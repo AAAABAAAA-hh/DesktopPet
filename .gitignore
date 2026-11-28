@@ -30,9 +30,11 @@ deskling.log
 screenshots/_*
 *.lnk
 
-# Build / packaging artifacts
-build/
-dist/
+# Build / packaging artifacts (root only; keep petapp/web3d/dist/pet3d.bundle.js!)
+/build/
+/dist/
+!petapp/web3d/dist/
+!petapp/web3d/dist/pet3d.bundle.js
 *.spec
 *.exe
 .godot/
