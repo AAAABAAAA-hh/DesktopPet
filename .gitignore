@@ -34,9 +34,13 @@ screenshots/_*
 build/
 dist/
 *.spec
+*.exe
 .godot/
 godot_runtime/.godot/
 *.zip
 
 # DSH workspace recovery marker
 .acl-recovery/
+
+# Local JS build dependencies (bundled into petapp/web3d/dist/pet3d.bundle.js)
+petapp/web3d/node_modules/

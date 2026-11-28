@@ -1,9 +1,9 @@
 {
   "name": "伊蕾娜",
   "slug": "elaina",
-  "subtitle": "灰之魔女 · 旅行中",
-  "order": 5,
-  "scale": 0.88,
+  "subtitle": "灰之魔女 · 2.5D",
+  "order": 6.0,
+  "scale": 0.78,
   "temper": 0.9,
   "accent": "#9B7BD6",
   "canvas": [
@@ -245,5 +245,6 @@
     "walk_right": "body.png",
     "drag": "body.png"
   },
-  "face_static": true
+  "face_static": true,
+  "avatar": "avatar.png"
 }

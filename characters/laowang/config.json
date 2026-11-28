@@ -1,9 +1,9 @@
 {
   "name": "老王",
   "slug": "laowang",
-  "subtitle": "宿舍卷王兼养生大师",
-  "order": 3,
-  "scale": 0.9,
+  "subtitle": "随性搭档 · 3D",
+  "order": 8.0,
+  "scale": 0.74,
   "temper": 0.6,
   "accent": "#7F9E62",
   "canvas": [

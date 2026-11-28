@@ -18,7 +18,7 @@ class TrayController:
     def __init__(self, manager: PetManager) -> None:
         self.manager = manager
         self.icon = QSystemTrayIcon(manager.common.icon)
-        self.icon.setToolTip("桌角同学 Deskling")
+        self.icon.setToolTip("桌面宠物 Deskling")
         self.menu = QMenu()
         self.menu.setToolTipsVisible(True)
         self.icon.setContextMenu(self.menu)
@@ -88,7 +88,7 @@ class TrayController:
     def _rebuild_menu(self) -> None:
         self.menu.clear()
         count = len(self.manager.windows)
-        header = self._action(f"桌角同学 · 已召唤 {count} 位")
+        header = self._action(f"桌面宠物 · 已召唤 {count} 位")
         header.setEnabled(False)
         self.menu.addAction(header)
         active = self.manager.active_window

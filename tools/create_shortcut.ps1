@@ -45,7 +45,11 @@ $desktop = [Environment]::GetFolderPath("Desktop")
 if (-not (Test-Path -LiteralPath $desktop)) {
     throw "找不到桌面目录：$desktop"
 }
-$shortcutPath = Join-Path $desktop "桌角同学.lnk"
+$oldShortcutPath = Join-Path $desktop "桌角同学.lnk"
+if (Test-Path -LiteralPath $oldShortcutPath) {
+    Remove-Item -LiteralPath $oldShortcutPath -Force -ErrorAction SilentlyContinue
+}
+$shortcutPath = Join-Path $desktop "桌面宠物.lnk"
 
 $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
@@ -53,7 +57,7 @@ $shortcut.TargetPath = $pythonw
 $shortcut.Arguments = '"' + $MainPy + '"'
 $shortcut.WorkingDirectory = $Project
 $shortcut.IconLocation = "$IconPath,0"
-$shortcut.Description = "桌角同学 Deskling - 桌面纸片人桌宠"
+$shortcut.Description = "桌面宠物 Deskling - 3D 二次元桌面宠物"
 $shortcut.WindowStyle = 7
 $shortcut.Save()
 

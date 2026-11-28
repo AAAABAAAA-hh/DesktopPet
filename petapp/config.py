@@ -791,6 +791,12 @@ class Settings:
     first_run: bool = True
     # Per-character display scale chosen in the settings panel.
     scales: dict[str, float] = field(default_factory=dict)
+    # Cloud AI 3D & Image recreation API settings (stored locally only).
+    tripo_api_key: str = ""
+    hf_token: str = ""
+    image_api_base: str = "https://api.siliconflow.cn/v1"
+    image_api_key: str = ""
+    image_api_model: str = "Kwai-Kolors/Kolors"
 
     def scale_for(self, slug: str, fallback: float) -> float:
         value = self.scales.get(slug)
@@ -823,6 +829,9 @@ class Settings:
                 pass
         if isinstance(raw.get("last_character"), str):
             settings.last_character = raw["last_character"]
+        for str_field in ("tripo_api_key", "hf_token", "image_api_base", "image_api_key", "image_api_model"):
+            if isinstance(raw.get(str_field), str):
+                setattr(settings, str_field, raw[str_field])
         scales_raw = raw.get("scales")
         if isinstance(scales_raw, dict):
             for slug, value in scales_raw.items():

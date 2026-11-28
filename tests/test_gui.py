@@ -826,7 +826,7 @@ class GuiSmokeTests(unittest.TestCase):
             try:
                 self.assertIn("导入新角色", dialog._import_button.text())
                 self.assertEqual(len(dialog._cards), len(self.characters))
-                self.assertEqual(dialog._nav.count(), 3)
+                self.assertEqual(dialog._nav.count(), 4)
                 dialog._nav.setCurrentRow(1)
                 self.assertEqual(dialog._pages.currentIndex(), 1)
                 dialog._nav.setCurrentRow(2)

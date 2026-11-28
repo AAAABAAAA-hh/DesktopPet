@@ -345,6 +345,10 @@ class PetManager(QObject):
         title: str | None = None,
         big_head: bool | None = None,
         head_scale: float = 1.4,
+        recreate_3d: bool = False,
+        anime_style: str = "shinkai",
+        generation_mode: str = "",
+        progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[bool, str, CharacterConfig | None]:
         """Create a new character from one uploaded image and use it now.
 
@@ -380,10 +384,28 @@ class PetManager(QObject):
                 posture="sit" if bust_mode else ("stand" if bust_mode is False else None),
                 big_head=big_head,
                 head_scale=head_scale,
+                recreate_3d=recreate_3d,
+                anime_style=anime_style,
+                generation_mode=generation_mode,
+                tripo_api_key=self.settings.tripo_api_key,
+                hf_token=self.settings.hf_token,
+                image_api_key=self.settings.image_api_key,
+                image_api_base=self.settings.image_api_base,
+                image_api_model=self.settings.image_api_model,
+                progress_cb=progress_cb,
             )
         except Exception as exc:
             log.warning("导入角色失败：%s", exc)
             return False, f"导入失败：{exc}", None
+        return self.register_imported_character(character)
+
+    def register_imported_character(
+        self,
+        character: CharacterConfig,
+    ) -> tuple[bool, str, CharacterConfig | None]:
+        """Register an already-packaged character on the UI thread and switch to it."""
+        if self._closed:
+            return False, "程序正在退出。", None
         self.characters.append(character)
         self.by_slug[character.slug] = character
         self._icon_cache.pop(character.slug, None)
@@ -491,6 +513,155 @@ class PetManager(QObject):
         self.save_settings()
         self._update_tray()
         return True, f"已更新「{updated.name}」的角色信息。"
+
+    def remodel_character_files(
+        self,
+        slug: str,
+        *,
+        generation_mode: str,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> CharacterConfig:
+        """Rebuild or switch the modeling mode of an existing custom character on disk.
+
+        Safe to run on a worker thread; follow up with :meth:`reload_character`
+        on the UI thread.
+        """
+        from . import cloud_ai
+
+        character = self.by_slug.get(slug)
+        if character is None:
+            raise ValueError("找不到这个角色。")
+        if character.is_system:
+            raise ValueError(f"「{character.name}」是系统初始角色，无法修改建模方式。")
+
+        folder = character.folder
+        config_file = folder / "config.json"
+        raw = json.loads(config_file.read_text(encoding="utf-8-sig"))
+        source_img = next(
+            (folder / name for name in ("body_full.png", "body.png", "avatar.png") if (folder / name).is_file()),
+            None,
+        )
+
+        mode = str(generation_mode or "").strip()
+        if mode == "2d":
+            (folder / "model.glb").unlink(missing_ok=True)
+            (folder / "anime25d.json").unlink(missing_ok=True)
+            raw["render_mode"] = "2d"
+        elif mode == "local_anime25d":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于二次元重绘的原图。")
+            from . import ai_recreate
+
+            img = packager.load_photo(source_img)
+            cutout, _sticker, _method = packager._prepare_subject(img, True)
+            cutout = ai_recreate.stylize_anime(cutout, style="shinkai")
+            canvas, _content = packager._place_on_canvas(cutout)
+            geometry = packager._measure_layers(canvas)
+            head_layer, body_layer = packager._slice_layers(canvas, geometry)
+            head_bbox = packager._alpha_bbox(head_layer)
+            avatar = packager._avatar_image(canvas, head_bbox)
+            canvas.save(str(folder / "body_full.png"), "PNG")
+            head_layer.save(str(folder / "head.png"), "PNG")
+            body_layer.save(str(folder / "body.png"), "PNG")
+            avatar.save(str(folder / "avatar.png"), "PNG")
+            (folder / "model.glb").unlink(missing_ok=True)
+            (folder / "anime25d.json").write_text(
+                json.dumps({"mode": "anime25d", "style": "shinkai"}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            raw["render_mode"] = "2d"
+        elif mode == "free_hunyuan3d":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于建模的原图。")
+            tmp_glb = folder / "._remodel_hunyuan.glb"
+            try:
+                cloud_ai.generate_free_hunyuan3d_glb(
+                    source_img,
+                    tmp_glb,
+                    hf_token=self.settings.hf_token,
+                    progress_cb=progress_cb,
+                )
+                tmp_glb.replace(folder / "model.glb")
+            finally:
+                tmp_glb.unlink(missing_ok=True)
+            raw["render_mode"] = "glb3d"
+        elif mode == "tripo3d":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于建模的原图。")
+            tmp_glb = folder / "._remodel_tripo.glb"
+            try:
+                cloud_ai.generate_tripo3d_glb(
+                    source_img,
+                    tmp_glb,
+                    api_key=self.settings.tripo_api_key,
+                    progress_cb=progress_cb,
+                )
+                tmp_glb.replace(folder / "model.glb")
+            finally:
+                tmp_glb.unlink(missing_ok=True)
+            raw["render_mode"] = "glb3d"
+        elif mode == "cloud_anime":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于重绘的原图。")
+            tmp_png = folder / "._remodel_redraw.png"
+            try:
+                cloud_ai.generate_cloud_anime_redraw(
+                    source_img,
+                    tmp_png,
+                    api_key=self.settings.image_api_key,
+                    api_base=self.settings.image_api_base,
+                    model=self.settings.image_api_model,
+                    prompt_hint=character.subtitle,
+                    progress_cb=progress_cb,
+                )
+                img = packager.load_photo(tmp_png)
+                cutout, _sticker, _method = packager._prepare_subject(img, True)
+                canvas, _content = packager._place_on_canvas(cutout)
+                geometry = packager._measure_layers(canvas)
+                head_layer, body_layer = packager._slice_layers(canvas, geometry)
+                head_bbox = packager._alpha_bbox(head_layer)
+                avatar = packager._avatar_image(canvas, head_bbox)
+                canvas.save(str(folder / "body_full.png"), "PNG")
+                head_layer.save(str(folder / "head.png"), "PNG")
+                body_layer.save(str(folder / "body.png"), "PNG")
+                avatar.save(str(folder / "avatar.png"), "PNG")
+            finally:
+                tmp_png.unlink(missing_ok=True)
+            (folder / "model.glb").unlink(missing_ok=True)
+            (folder / "anime25d.json").write_text(
+                json.dumps({"mode": "anime25d", "style": "3d_anime"}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            raw["render_mode"] = "2d"
+            raw["bust_mode"] = False
+            raw["posture"] = "stand"
+        else:
+            raise ValueError(f"不支持的建模方式：{mode}")
+
+        config_file.write_text(
+            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return load_character(folder)
+
+    def reload_character(self, updated: CharacterConfig) -> tuple[bool, str]:
+        """Refresh caches and respawn the live window after remodeling a character."""
+        slug = updated.slug
+        self.characters = [updated if c.slug == slug else c for c in self.characters]
+        self.characters.sort(key=lambda c: (c.order, c.name))
+        self.by_slug[slug] = updated
+        self._asset_cache.pop(slug, None)
+        self._icon_cache.pop(slug, None)
+
+        window = self.window_for_slug(slug)
+        if window is not None:
+            visible = window.isVisible()
+            position = QPoint(window.x(), window.y())
+            self._dismiss_window(window)
+            if visible and not self._closed:
+                self.spawn(updated, position=position, drop_in=False)
+        self._update_tray()
+        return True, f"已重新生成「{updated.name}」的模型并立即生效。"
 
     def delete_character(self, slug: str | CharacterConfig) -> tuple[bool, str]:
         """Remove a custom character folder and every reference to it.
@@ -904,6 +1075,20 @@ class PetManager(QObject):
         pat = menu.addAction("摸摸头（滚轮也能摸）")
         pat.triggered.connect(lambda _=False, w=window: w.pat(force=True))
 
+        perform_menu = self._style_menu(menu.addMenu("🎭 表演动作"))
+        for label, act_key, dur in (
+            ("👋 挥手打招呼", "wave", 2.6),
+            ("💃 开心转圈跳舞", "dance", 3.4),
+            ("🙆 伸个大懒腰", "stretch", 2.8),
+            ("🎉 开心跳跃", "jump", 2.0),
+            ("🫶 害羞比心", "shy", 2.8),
+            ("🙇 鞠躬致谢", "bow", 2.4),
+        ):
+            act = perform_menu.addAction(label)
+            act.triggered.connect(
+                lambda _=False, w=window, k=act_key, d=dur: w.perform_action(k, d)
+            )
+
         feed_menu = self._style_menu(menu.addMenu("投喂"))
         self.add_food_actions(feed_menu, window.feed_item)
 
@@ -1057,10 +1242,10 @@ class PetManager(QObject):
     # ------------------------------------------------------------------
     def tooltip_text(self) -> str:
         if not self._windows:
-            return "桌角同学 · 桌面空空如也"
+            return "桌面宠物 · 桌面空空如也"
         active = self.active_window
         if active is None:
-            return f"桌角同学 · 已召唤 {len(self._windows)} 位"
+            return f"桌面宠物 · 已召唤 {len(self._windows)} 位"
         text = f"{active.config.name}：{active.model.mood_label()} · 火气 {int(active.model.anger)}%"
         if len(self._windows) > 1:
             text += f" · 共 {len(self._windows)} 位"

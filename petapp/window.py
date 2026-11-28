@@ -46,6 +46,7 @@ from .model import Activity, Expression, PetModel
 from .motion import BounceHop, ClickCombo, HopSample, TapBounce
 from .rig import RagdollRig, RigPose
 from .theme import emoji_font, font
+from .web3d_view import Web3DPetView, character_has_3d, web3d_supported
 
 log = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ class PetWindow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
-        self.setWindowTitle(f"{config.name} · 桌角同学")
+        self.setWindowTitle(f"{config.name} · 桌面宠物")
         self.setWindowIcon(common.icon)
         self.setToolTip(
             f"{config.name} · {config.subtitle}\n"
@@ -263,6 +264,8 @@ class PetWindow(QWidget):
         self._menu_open = False
         self._hover = False
         self._hwnd = 0
+        self._perch_hwnd = 0
+        self._perch_offset_x = 0.0
         self._pass_through = False
         self._native_configured = False
         self._closing_silently = False
@@ -276,6 +279,17 @@ class PetWindow(QWidget):
         # Optional external Godot renderer (engine/bridge.py).  None keeps the
         # normal PyQt render path; no Godot executable is required.
         self._godot_bridge: Any | None = None
+        # Embedded Three.js + VRM / Chibi3D renderer (transparent QWebEngineView).
+        self._web3d: Web3DPetView | None = None
+        self._pat_glow: float = 0.0
+        if web3d_supported() and character_has_3d(config.folder):
+            try:
+                self._web3d = Web3DPetView(config.folder, self)
+                self._web3d.setGeometry(self._side, self._top_space, self._pet_w, self._pet_h)
+                self._web3d.show()
+            except Exception as exc:
+                log.warning("3D 渲染视图初始化失败，回退 2D 渲染: %s", exc)
+                self._web3d = None
 
         # Wardrobe is accessory-only now: head_top / face / hand.  There is no
         # torso/outfit overlay that could land as a stray rectangle on art
@@ -403,6 +417,12 @@ class PetWindow(QWidget):
             except Exception:
                 log.debug("Godot renderer shutdown failed", exc_info=True)
             self._godot_bridge = None
+        if self._web3d is not None:
+            try:
+                self._web3d.dispose()
+            except Exception:
+                log.debug("Web3D renderer shutdown failed", exc_info=True)
+            self._web3d = None
         self._ticker.stop()
         self._click_timer.stop()
         self.hide()
@@ -438,6 +458,63 @@ class PetWindow(QWidget):
 
     def _ground_window_y(self) -> float:
         return float(self._current_screen_rect().bottom() - FOOT_GAP - (self._top_space + self._pet_h))
+
+    def _perch_enabled(self) -> bool:
+        if not win32.IS_WINDOWS:
+            return False
+        platform = (QGuiApplication.platformName() or "").lower()
+        return platform not in {"offscreen", "minimal", "minimalegl"}
+
+    def _pet_own_hwnds(self) -> set[int]:
+        hwnds: set[int] = set()
+        if self._hwnd:
+            hwnds.add(self._hwnd)
+        for win in getattr(self.manager, "windows", ()):
+            h = getattr(win, "_hwnd", 0)
+            if h:
+                hwnds.add(h)
+        return hwnds
+
+    def _find_window_perch(self, feet_x: float, prev_feet_y: float, curr_feet_y: float, *, tolerance: float = 28.0) -> tuple[int, float, float] | None:
+        """Check if the pet's feet can land on any visible app window's top edge."""
+        if not self._perch_enabled():
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        screen_rect = self._current_screen_rect()
+        for hwnd, pl, pt, pr, _pb in win32.visible_window_perches(self._pet_own_hwnds()):
+            wl, wt, wr = pl / dpr, pt / dpr, pr / dpr
+            # Ignore maximized windows flush with the very top of the screen
+            if wt <= screen_rect.top() + 36:
+                continue
+            if not (wl + 24 <= feet_x <= wr - 24):
+                continue
+            crossed = prev_feet_y <= wt + 10 and curr_feet_y >= wt - 6
+            near = abs(curr_feet_y - wt) <= tolerance
+            if crossed or near:
+                return (hwnd, wl, wt)
+        return None
+
+    def _sync_perch_position(self) -> bool:
+        """Keep the pet seated cleanly on its perched app window. Returns False if lost."""
+        if not self._perch_hwnd:
+            return False
+        rect = win32.window_rect(self._perch_hwnd)
+        if rect is None:
+            self._perch_hwnd = 0
+            return False
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        wl, wt, wr, _wb = rect[0] / dpr, rect[1] / dpr, rect[2] / dpr, rect[3] / dpr
+        screen_rect = self._current_screen_rect()
+        if wt <= screen_rect.top() + 20 or wt >= screen_rect.bottom() - 20:
+            self._perch_hwnd = 0
+            return False
+        clamped_offset = max(28.0, min(wr - wl - 28.0, self._perch_offset_x))
+        feet_x = wl + clamped_offset
+        self._x = feet_x - self._side - self._pet_w / 2.0
+        # Slight 14px overlap so seated legs hang naturally over the window's title bar!
+        self._y = wt - (self._top_space + self._pet_h) + 14.0
+        self.move(round(self._x), round(self._y))
+        return True
 
     def _body_edges(self, x: float | None = None) -> tuple[float, float]:
         x = self._x if x is None else x
@@ -485,6 +562,8 @@ class PetWindow(QWidget):
         self._paint_w = self._pet_w + self._side * 2
         self._paint_h = self._pet_h + self._top_space + 5
         self.setFixedSize(self._paint_w, self._paint_h)
+        if self._web3d is not None:
+            self._web3d.setGeometry(self._side, self._top_space, self._pet_w, self._pet_h)
         self._x = feet_x - self._pet_w / 2 - self._side
         self._snap_x()
         if self._mode not in {
@@ -505,6 +584,8 @@ class PetWindow(QWidget):
         now = time.monotonic()
         old = self._mode
         self._mode = mode
+        if mode in {Activity.DRAG.value, Activity.WALK.value}:
+            self._perch_hwnd = 0
         self._mode_started = now
         self.model.set_activity(mode)
         # 30 Hz is plenty: the held pose is a slow damped lean plus a ≤1.5 Hz
@@ -614,7 +695,55 @@ class PetWindow(QWidget):
         distance = min(self._hop.distance, max(0.0, available))
         self._hop_distance = distance if self._direction > 0 else -distance
 
+    def _smooth_walk_step(self, now: float, dt: float) -> None:
+        """Continuous, butter-smooth horizontal stroll for 3D / 2.5D characters (zero stop-and-go hop stutter!)."""
+        self._resting_sit = False
+        self._hop_y = 0.0
+        self._hop_scale_x = 1.0
+        self._hop_scale_y = 1.0
+
+        rect = self._current_screen_rect()
+        left_edge, right_edge = self._body_edges()
+        if self._direction > 0 and right_edge >= rect.right() - 4.0:
+            self._direction = -1
+        elif self._direction < 0 and left_edge <= rect.left() + 4.0:
+            self._direction = 1
+        self._facing = 1 if self._direction > 0 else -1
+
+        remaining = max(0.0, self._walk_until - now)
+        ease_out = min(1.0, remaining / 0.45) if remaining < 0.45 else 1.0
+        target_vx = self._direction * 62.0 * ease_out
+        blend = min(1.0, dt * 8.0)
+        self._vx += (target_vx - self._vx) * blend
+        self._x += self._vx * dt
+
+        left_edge, right_edge = self._body_edges()
+        if left_edge < rect.left():
+            self._x += rect.left() - left_edge
+            self._direction = 1
+            self._facing = 1
+            self._vx = abs(self._vx) * 0.5
+        elif right_edge > rect.right():
+            self._x -= right_edge - rect.right()
+            self._direction = -1
+            self._facing = -1
+            self._vx = -abs(self._vx) * 0.5
+
+        self._y = self._ground_window_y()
+        nx, ny = round(self._x), round(self._y)
+        if nx != self.x() or ny != self.y():
+            self.move(nx, ny)
+
+        if now >= self._walk_until:
+            self._vx = 0.0
+            self._set_mode(Activity.IDLE.value)
+            self._next_decision = now + self._rng.uniform(5.0, 10.0)
+        self.update()
+
     def _hop_step(self, now: float, dt: float) -> None:
+        if self._web3d is not None:
+            self._smooth_walk_step(now, dt)
+            return
         sample: HopSample = self._hop.sample(now - self._hop_cycle_started)
         self._resting_sit = sample.phase == "rest"
         ratio = (
@@ -782,6 +911,68 @@ class PetWindow(QWidget):
     def _godot_active(self) -> bool:
         return self._godot_bridge is not None and self._godot_bridge.running
 
+    def _sync_web3d_renderer(self, now: float, dt: float) -> None:
+        """Stream live pose, expression, and mouse look-at coordinates to the 3D view."""
+        if self._web3d is None:
+            return
+        cursor = QCursor.pos()
+        head = self.head_center_global()
+        look_x = max(-1.0, min(1.0, (cursor.x() - head.x()) / 380.0))
+        look_y = max(-1.0, min(1.0, -(cursor.y() - head.y()) / 320.0))
+
+        # Decay pat glow smoothly
+        if self._pat_glow > 0.0:
+            self._pat_glow = max(0.0, self._pat_glow - dt * 1.4)
+
+        blinking = now < self._blink_until
+        expr = self.model.face(blinking)
+        if expr == Expression.BLINK.value:
+            expr = Expression.NORMAL.value
+        if self._mode == Activity.DRAG.value:
+            expr = "drag"
+        elif self._mode == Activity.RAGE.value:
+            expr = "rage"
+        elif self._mode == Activity.EAT.value:
+            expr = "eat"
+        elif not self.model.awake():
+            expr = "sleep"
+
+        tap_sx, tap_sy = self._tap_bounce.scales(now)
+        vx = self._pointer_vx if self._mode == Activity.DRAG.value else self._vx
+        food_url = ""
+        eat_progress = 0.0
+        food_spicy = False
+        if self._mode == Activity.EAT.value and self._food_item is not None:
+            eat_progress = max(
+                0.0,
+                min(1.0, (now - self._eat_started) / max(0.1, self._eat_end - self._eat_started)),
+            )
+            food_spicy = bool(self._food_item.anger > 0)
+            food_path = self._food_item.file
+            if food_path.is_file():
+                try:
+                    food_url = self._web3d.asset_url(food_path)
+                except Exception:
+                    food_url = ""
+        self._web3d.push_state(
+            {
+                "mode": "sleep" if not self.model.awake() else self._mode,
+                "expression": expr,
+                "lookX": round(look_x, 3),
+                "lookY": round(look_y, 3),
+                "vx": round(float(vx), 1),
+                "vy": round(float(self._vy), 1),
+                "direction": int(self._facing),
+                "tapScaleX": round(float(tap_sx), 4),
+                "tapScaleY": round(float(tap_sy), 4),
+                "patIntensity": round(float(self._pat_glow), 3),
+                "landSquash": round(float(self._rig_pose.squash), 4),
+                "foodUrl": food_url,
+                "eatProgress": round(float(eat_progress), 3),
+                "foodSpicy": food_spicy,
+            }
+        )
+
     def _sync_godot_renderer(self) -> None:
         if self._godot_bridge is None:
             return
@@ -827,6 +1018,31 @@ class PetWindow(QWidget):
         if include_hint:
             self._hint_due = time.monotonic() + 5.6
 
+    def perform_action(self, action_name: str, duration: float = 2.8) -> None:
+        """Play a full-body 3D performance animation (wave/dance/stretch/jump/shy/bow)."""
+        labels = {
+            "wave": "嗨！看到我挥手了吗～",
+            "dance": "转个圈跳支舞给你看！♪",
+            "stretch": "呼啊——伸个大懒腰好舒服～",
+            "jump": "耶！起飞啦！",
+            "shy": "唔……别一直盯着我看啦。",
+            "bow": "谢谢你的陪伴，请多指教！",
+        }
+        self._interrupt_autonomy()
+        if self._mode in {Activity.SLEEP.value, Activity.SIT.value}:
+            self._set_mode(Activity.IDLE.value)
+        if self._web3d is not None:
+            self._web3d.trigger_action(action_name, duration)
+        self._tap_bounce.trigger(time.monotonic(), 0.7)
+        if action_name in {"dance", "jump", "wave"}:
+            self._spawn_sparkles(4)
+        elif action_name in {"shy", "bow"}:
+            self._spawn_hearts(3)
+        line = labels.get(action_name)
+        if line:
+            self.say(line, priority=1, voice_kind="happy")
+        self.update()
+
     def pat(self, *, force: bool = False, quiet: bool = False) -> None:
         now = time.monotonic()
         if not force and now < self._pat_cooldown:
@@ -836,6 +1052,7 @@ class PetWindow(QWidget):
         self._interrupt_autonomy()
         self._pat_cooldown = now + 0.22
         self._pat_count += 1
+        self._pat_glow = 1.0
         self.model.pat()
         if self._mode == Activity.SLEEP.value:
             self._spawn_zzz(1)
@@ -1342,6 +1559,7 @@ class PetWindow(QWidget):
         self._update_sweat(now, dt)
         self._update_auto_life(now)
         self._sync_godot_renderer()
+        self._sync_web3d_renderer(now, dt)
 
         if self._rage_pending_at is not None and now >= self._rage_pending_at:
             self._rage_pending_at = None
@@ -1445,7 +1663,15 @@ class PetWindow(QWidget):
             Activity.RAGE.value,
             Activity.SLEEP.value,
         }:
-            if not self._at_floor(3.0):
+            if self._perch_hwnd and mode != Activity.WALK.value:
+                if self._sync_perch_position():
+                    if mode == Activity.SIT.value:
+                        # Stay perched comfortably on the window until dragged or told to move
+                        self._sit_until = max(self._sit_until, now + 4.0)
+                else:
+                    self._set_mode(Activity.FALL.value)
+                    return
+            elif not self._at_floor(3.0):
                 self._set_grounded()
             else:
                 self._y = self._ground_window_y()
@@ -1508,6 +1734,7 @@ class PetWindow(QWidget):
             self._rage_pending_at = now + 0.45
 
     def _fall_step(self, now: float, dt: float) -> None:
+        prev_feet_y = self._y + self._top_space + self._pet_h
         self._vy += 1750.0 * dt
         self._y += self._vy * dt
         self._x += self._vx * dt
@@ -1520,6 +1747,27 @@ class PetWindow(QWidget):
             self._x -= right_edge - rect.right()
             self._vx = -abs(self._vx) * 0.3
         self._y = max(self._y, rect.top() - 100.0)
+
+        # Desktop Mate style: catch any visible application window top edge while falling!
+        if self._vy > 0 and self._landed_from_drag:
+            feet_x = self._x + self._side + self._pet_w / 2.0
+            curr_feet_y = self._y + self._top_space + self._pet_h
+            hit = self._find_window_perch(feet_x, prev_feet_y, curr_feet_y, tolerance=18.0)
+            if hit is not None:
+                hwnd, wl, wt = hit
+                self._perch_hwnd = hwnd
+                self._perch_offset_x = feet_x - wl
+                self._vx = 0.0
+                self._vy = 0.0
+                self._fall_bounces = 0
+                self._landed_from_drag = False
+                self._sync_perch_position()
+                self._rig.land(220.0, bounce=False)
+                self._sit_until = now + 20.0
+                self._set_mode(Activity.SIT.value)
+                self._spawn_sparkles(2)
+                return
+
         ground = self._ground_window_y()
         if self._y >= ground:
             impact = max(0.0, self._vy)
@@ -2012,7 +2260,7 @@ class PetWindow(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        if not self._godot_active:
+        if not self._godot_active and self._web3d is None:
             self._paint_character(painter, now)
         self._paint_sweat_drop(painter, now)
         if self._mode == Activity.RAGE.value:
@@ -2457,6 +2705,25 @@ class PetWindow(QWidget):
         vy = max(-1300.0, min(1400.0, vy))
         self._vx = vx * 0.7
         self._vy = min(700.0, max(-200.0, vy * 0.6))
+        self._perch_hwnd = 0
+        # If dropped gently right onto a visible window's top edge, perch immediately!
+        if abs(vx) < 420 and abs(vy) < 420:
+            feet_x = self._x + self._side + self._pet_w / 2.0
+            feet_y = self._y + self._top_space + self._pet_h
+            hit = self._find_window_perch(feet_x, feet_y, feet_y, tolerance=34.0)
+            if hit is not None:
+                hwnd, wl, _wt = hit
+                self._perch_hwnd = hwnd
+                self._perch_offset_x = feet_x - wl
+                self._vx = 0.0
+                self._vy = 0.0
+                self._landed_from_drag = False
+                self._sync_perch_position()
+                self._sit_until = time.monotonic() + 20.0
+                self._set_mode(Activity.SIT.value)
+                self._spawn_sparkles(2)
+                self.update()
+                return
         self._landed_from_drag = True
         self._set_mode(Activity.FALL.value)
         if abs(vx) + abs(vy) > 650:

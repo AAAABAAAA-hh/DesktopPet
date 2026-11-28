@@ -1,4 +1,4 @@
-"""Deskling · 桌角同学 — launcher.
+"""Deskling · 桌面宠物 — launcher.
 
 Double-click start.bat, or run:
     python main.py
@@ -9,9 +9,18 @@ from __future__ import annotations
 import argparse
 import logging
 import logging.handlers
+import os
 import sys
 import traceback
 from pathlib import Path
+
+# Ensure embedded Three.js / VRM WebEngineView can load Qt6 DLLs under Anaconda
+# on Windows, bypasses system proxy for 127.0.0.1 assets, and enables RTX WebGL.
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+os.environ.setdefault(
+    "QTWEBENGINE_CHROMIUM_FLAGS",
+    "--no-sandbox --no-proxy-server --enable-webgl --ignore-gpu-blocklist",
+)
 
 PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
@@ -21,6 +30,10 @@ try:
     from PyQt6.QtCore import QLockFile, Qt
     from PyQt6.QtGui import QGuiApplication, QIcon
     from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+    try:
+        from PyQt6 import QtWebEngineWidgets as _QtWebEngineWidgets  # noqa: F401
+    except Exception:
+        pass
 except ImportError as exc:  # pragma: no cover - friendly first-run error
     print("缺少 PyQt6，请先运行：python -m pip install -r requirements.txt", file=sys.stderr)
     print(f"详细错误：{exc}", file=sys.stderr)
@@ -48,7 +61,7 @@ log = logging.getLogger("deskling")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="桌角同学 Deskling 桌宠")
+    parser = argparse.ArgumentParser(description="桌面宠物 Deskling")
     parser.add_argument("--debug", action="store_true", help="在控制台输出调试日志")
     parser.add_argument(
         "--allow-multiple",
@@ -98,7 +111,7 @@ def install_excepthook(app: QApplication) -> None:
         try:
             QMessageBox.critical(
                 None,
-                "桌角同学出现了一点问题",
+                "桌面宠物出现了一点问题",
                 "程序遇到一个未预料的错误，但可能还在运行。\n\n"
                 f"{exc_type.__name__}: {exc_value}\n\n"
                 f"完整日志：{LOG_FILE}",
@@ -120,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1] + list(argv or []))
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Deskling")
-    app.setApplicationDisplayName("桌角同学")
+    app.setApplicationDisplayName("桌面宠物")
     app.setOrganizationName("Deskling")
     apply_app_style(app)
     win32.set_app_user_model_id()
@@ -136,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("已有实例正在运行")
             QMessageBox.information(
                 None,
-                "桌角同学已经在桌面上了",
+                "桌面宠物已经在桌面上了",
                 "它已经在运行啦。\n\n看看屏幕右下角的系统托盘，或者桌面上有没有一个纸片人。",
             )
             return 0
@@ -184,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif first_run and tray.icon.isVisible():
             tray.icon.showMessage(
-                "桌角同学已上线",
+                "桌面宠物已上线",
                 "左键点托盘图标可以显示/收起，右键有更多玩法。\n"
                 "右键桌宠可以投喂、换装，拖一个文件给它也行。",
                 QSystemTrayIcon.MessageIcon.Information,

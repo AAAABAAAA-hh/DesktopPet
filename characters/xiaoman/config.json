@@ -1,9 +1,9 @@
 {
   "name": "小满",
   "slug": "xiaoman",
-  "subtitle": "宿舍气氛组组长",
-  "order": 2,
-  "scale": 0.84,
+  "subtitle": "元气活力 · 3D",
+  "order": 1.0,
+  "scale": 0.74,
   "temper": 0.75,
   "accent": "#FF8A5B",
   "canvas": [

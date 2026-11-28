@@ -1,0 +1,69 @@
+{
+  "name": "星璃",
+  "subtitle": "双马尾 · 3D",
+  "accent": "#A855F7",
+  "scale": 0.72,
+  "order": 5.0,
+  "temper": 0.95,
+  "render_mode": "vrm3d",
+  "canvas": [
+    360,
+    540
+  ],
+  "head_rect": [
+    0.18,
+    0.05,
+    0.64,
+    0.34
+  ],
+  "body_rect": [
+    0.16,
+    0.38,
+    0.68,
+    0.6
+  ],
+  "mouth": [
+    0.5,
+    0.25
+  ],
+  "avatar": "avatar.png",
+  "layers": {
+    "body": "body.png",
+    "walk": "body.png",
+    "dangle": "body.png"
+  },
+  "expressions": {
+    "normal": "body.png"
+  },
+  "lines": {
+    "greet": [
+      "哟，我是苍空，以后就在你桌角常驻了。"
+    ],
+    "idle": [
+      "写代码累了就休息会儿吧。",
+      "这桌面视野不错。"
+    ],
+    "poke": [
+      "喂，别乱戳啊。",
+      "小心我记仇哦。"
+    ],
+    "pat": [
+      "嗯……还挺舒服的。"
+    ],
+    "drag": [
+      "喂！别随便拎人啊！"
+    ],
+    "drop": [
+      "稳稳落地。"
+    ],
+    "feed": [
+      "谢了，味道不错。"
+    ],
+    "sleep": [
+      "先小睡一会儿……"
+    ],
+    "rage": [
+      "忍不了了！"
+    ]
+  }
+}

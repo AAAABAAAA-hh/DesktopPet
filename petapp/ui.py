@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -80,7 +81,7 @@ ABOUT_HTML = """
 class AboutDialog(QDialog):
     def __init__(self, parent=None, open_folder_callback=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("桌角同学 Deskling · 使用说明")
+        self.setWindowTitle("桌面宠物 Deskling · 使用说明")
         self.setMinimumWidth(590)
         self.setStyleSheet(
             f"QDialog {{ background: {PAPER}; }}"
@@ -98,7 +99,7 @@ class AboutDialog(QDialog):
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         top.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
         text = QVBoxLayout()
-        title = QLabel("桌角同学")
+        title = QLabel("桌面宠物")
         title.setFont(font(24, QFont.Weight.Black))
         title.setStyleSheet("color:#3B3340;")
         subtitle = QLabel("Deskling · 桌面纸片人分身")
@@ -154,11 +155,14 @@ class AboutDialog(QDialog):
 
 @dataclass(frozen=True)
 class CharacterImportInfo:
-    """Metadata collected before an image is turned into a character."""
+    """Metadata collected before an image, VRM, or GLB is turned into a character."""
 
     name: str
     subtitle: str = "自定义导入角色"
     posture: str = "stand"
+    recreate_3d: bool = False
+    anime_style: str = "shinkai"
+    generation_mode: str = "2d"
 
 
 class CharacterImportDialog(QDialog):
@@ -177,89 +181,121 @@ class CharacterImportDialog(QDialog):
         initial: CharacterImportInfo | None = None,
         title: str = "导入新角色",
         accept_text: str = "生成角色",
+        allow_keep_model: bool = False,
     ) -> None:
         super().__init__(parent)
         if isinstance(preview, (str, Path)):
             preview = QPixmap(str(preview))
-        self.setWindowTitle(f"桌角同学 · {title}")
+        self.setWindowTitle(f"桌面宠物 · {title}")
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-        self.setMinimumWidth(430)
-        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ background: transparent; }}")
+        self.setMinimumWidth(490)
+        self.setStyleSheet("QLabel { background: transparent; }")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 18)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 22, 24, 20)
+        root.setSpacing(14)
 
-        header = QHBoxLayout()
+        # Hero preview header card
+        header_card = QFrame()
+        header_card.setObjectName("importFormCard")
+        header = QHBoxLayout(header_card)
+        header.setContentsMargins(16, 14, 16, 14)
+        header.setSpacing(14)
+
         self._preview = QLabel()
-        self._preview.setFixedSize(66, 66)
+        self._preview.setObjectName("importPreviewFrame")
+        self._preview.setFixedSize(92, 92)
         self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if preview is not None and not preview.isNull():
             self._preview.setPixmap(
                 preview.scaled(
-                    66,
-                    66,
+                    84,
+                    84,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-        header.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignTop)
+        else:
+            self._preview.setText("3D")
+            self._preview.setFont(font(18, QFont.Weight.Bold))
+        header.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
         heading = QVBoxLayout()
-        heading.setSpacing(2)
+        heading.setSpacing(4)
         title_label = QLabel(title)
-        title_label.setFont(font(17, QFont.Weight.Black))
-        title_label.setStyleSheet("color:#3B3340;")
-        subtitle = QLabel("图片只在本机处理，填好信息后立即生成角色卡。")
+        title_label.setFont(font(16, QFont.Weight.Black))
+        title_label.setStyleSheet("color:#1E2235;")
+        subtitle = QLabel("全程本机离线处理，支持照片本地 AI 二次元再造，或直接导入 .vrm 3D 模型。")
         subtitle.setObjectName("muted")
         subtitle.setFont(font(9))
         subtitle.setWordWrap(True)
         heading.addWidget(title_label)
         heading.addWidget(subtitle)
+        heading.addStretch(1)
         header.addLayout(heading, 1)
-        root.addLayout(header)
+        root.addWidget(header_card)
+
+        # Clean form card
+        form_card = QFrame()
+        form_card.setObjectName("importFormCard")
+        form_wrap = QVBoxLayout(form_card)
+        form_wrap.setContentsMargins(18, 16, 18, 16)
+        form_wrap.setSpacing(12)
 
         form = QGridLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(9)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(11)
         form.setColumnStretch(1, 1)
 
         name_label = QLabel("角色名称")
-        name_label.setFont(font(10, QFont.Weight.DemiBold))
+        name_label.setFont(font(9.5, QFont.Weight.DemiBold))
         self._name_edit = QLineEdit()
         self._name_edit.setMaxLength(24)
-        self._name_edit.setPlaceholderText("例如：小夏 / 隔壁班的猫")
+        self._name_edit.setPlaceholderText("例如：小夏 / 星野 / 隔壁班的猫")
         self._name_edit.setFont(font(10))
         form.addWidget(name_label, 0, 0)
         form.addWidget(self._name_edit, 0, 1)
 
-        subtitle_label = QLabel("头衔 / 人设简介")
-        subtitle_label.setFont(font(10, QFont.Weight.DemiBold))
+        subtitle_label = QLabel("头衔 / 人设")
+        subtitle_label.setFont(font(9.5, QFont.Weight.DemiBold))
         self._subtitle_edit = QLineEdit()
         self._subtitle_edit.setMaxLength(60)
-        self._subtitle_edit.setPlaceholderText("例如：图书馆常驻NPC / 后排摸鱼冠军")
+        self._subtitle_edit.setPlaceholderText("例如：图书馆常驻 NPC / 元气二次元伙伴")
         self._subtitle_edit.setFont(font(10))
         form.addWidget(subtitle_label, 1, 0)
         form.addWidget(self._subtitle_edit, 1, 1)
 
-        posture_label = QLabel("姿态类型")
-        posture_label.setFont(font(10, QFont.Weight.DemiBold))
+        posture_label = QLabel("默认姿态")
+        posture_label.setFont(font(9.5, QFont.Weight.DemiBold))
         self._posture_combo = QComboBox()
-        self._posture_combo.setFont(font(10))
-        self._posture_combo.addItem("站姿", "stand")
-        self._posture_combo.addItem("坐姿趴桌", "sit")
-        self._posture_combo.setItemData(
-            self._posture_combo.findData("stand"),
-            "会走动、会爬墙，适合全身立绘。",
-            Qt.ItemDataRole.ToolTipRole,
-        )
-        self._posture_combo.setItemData(
-            self._posture_combo.findData("sit"),
-            "固定在桌面一角，适合半身像、趴桌图。",
-            Qt.ItemDataRole.ToolTipRole,
-        )
+        self._posture_combo.setFont(font(9.5))
+        self._posture_combo.addItem("站姿漫游（会走动、坐下、互动）", "stand")
+        self._posture_combo.addItem("坐姿趴桌（固定在桌角陪伴）", "sit")
         form.addWidget(posture_label, 2, 0)
         form.addWidget(self._posture_combo, 2, 1)
-        root.addLayout(form)
+
+        style_label = QLabel("建模 / 生成模式")
+        style_label.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._recreate_combo = QComboBox()
+        self._recreate_combo.setFont(font(9.5))
+        if allow_keep_model:
+            self._recreate_combo.addItem("🔒 保持当前模型不变（仅修改名称 / 头衔 / 姿态）", ("keep", False))
+        self._recreate_combo.addItem("🎨 本地 AI 二次元重绘 + 2.5D 立体（100% 免费离线，永不限流）", ("local_anime25d", True))
+        self._recreate_combo.addItem("✨ 免费云端单图转3D（腾讯混元 3D，受公共 GPU 限额）", ("free_hunyuan3d", False))
+        self._recreate_combo.addItem("🧊 Tripo3D 云端单图生成3D 模型（.glb，需填 Key）", ("tripo3d", False))
+        self._recreate_combo.addItem("☁️ 云端 AI 3D 全身重绘 + 2.5D 立体（补全全身，需填生图 Key）", ("cloud_anime", False))
+        self._recreate_combo.addItem("🖼️ 保留原始 2D 立绘（本地 AI 去背景）", ("2d", False))
+        self._recreate_combo.setCurrentIndex(0 if allow_keep_model else 4)
+        form.addWidget(style_label, 3, 0)
+        form.addWidget(self._recreate_combo, 3, 1)
+        form_wrap.addLayout(form)
+
+        tip = QLabel("💡 提示：直接导入 .vrm / .glb 文件时会自动以3D 模式加载；照片想转3D 可先在「设置 → ☁️ AI 3D 接口」填 Key 或去混元 3D 官网免费导出 .glb。")
+        tip.setObjectName("importTipBanner")
+        tip.setFont(font(8.8))
+        tip.setWordWrap(True)
+        form_wrap.addWidget(tip)
+        root.addWidget(form_card)
 
         if initial is not None:
             self._name_edit.setText(initial.name)
@@ -317,10 +353,15 @@ class CharacterImportDialog(QDialog):
         super().keyPressEvent(event)
 
     def info(self) -> CharacterImportInfo:
+        style_data = self._recreate_combo.currentData()
+        gen_mode, recreate_3d = style_data if isinstance(style_data, tuple) else ("2d", False)
         return CharacterImportInfo(
             name=self._name_edit.text().strip(),
             subtitle=self._subtitle_edit.text().strip() or "自定义导入角色",
             posture=str(self._posture_combo.currentData() or "stand"),
+            recreate_3d=bool(recreate_3d),
+            anime_style="shinkai",
+            generation_mode=str(gen_mode),
         )
 
     @classmethod
@@ -372,6 +413,7 @@ class CharacterEditDialog(CharacterImportDialog):
             initial=initial,
             title=title,
             accept_text=accept_text,
+            allow_keep_model=True,
         )
 
 
@@ -387,7 +429,7 @@ class SettingsDialog(QDialog):
         super().__init__(None)
         self.manager = manager
         self._cards: dict[str, QToolButton] = {}
-        self.setWindowTitle("桌角同学 · 设置")
+        self.setWindowTitle("桌面宠物 · 设置")
         self.setWindowIcon(manager.common.icon)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.setWindowModality(Qt.WindowModality.NonModal)
@@ -451,27 +493,36 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------------
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(26, 22, 26, 18)
-        root.setSpacing(12)
-        root.addLayout(self._build_header())
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(14)
+        root.addWidget(self._build_header_card())
 
         body = QHBoxLayout()
-        body.setSpacing(16)
+        body.setSpacing(14)
+        sidebar = QFrame()
+        sidebar.setObjectName("settingsSidebar")
+        sidebar.setFixedWidth(168)
+        side_layout = QVBoxLayout(sidebar)
+        side_layout.setContentsMargins(6, 10, 6, 10)
+        side_layout.setSpacing(4)
+
         self._nav = QListWidget()
         self._nav.setObjectName("settingsNav")
-        self._nav.setMinimumWidth(150)
-        self._nav.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
+        self._nav.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._nav.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._nav.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        for title in ("人物模型", "桌面行为", "关于 / 数据"):
+        for title in ("✨  人物模型", "🎮  桌面行为", "☁️  AI 3D 接口", "📦  关于 / 数据"):
             self._nav.addItem(title)
         self._nav.setCurrentRow(0)
-        body.addWidget(self._nav, 0, Qt.AlignmentFlag.AlignTop)
+        side_layout.addWidget(self._nav)
+        side_layout.addStretch(1)
+        body.addWidget(sidebar, 0)
 
         self._pages = QStackedWidget()
         self._pages.addWidget(self._wrap_page(self._page_model()))
         self._pages.addWidget(self._wrap_page(self._page_behavior()))
+        self._pages.addWidget(self._wrap_page(self._page_ai()))
         self._pages.addWidget(self._wrap_page(self._page_about()))
         body.addWidget(self._pages, 1)
         self._nav.currentRowChanged.connect(self._pages.setCurrentIndex)
@@ -480,39 +531,48 @@ class SettingsDialog(QDialog):
         root.addLayout(self._build_footer())
         self._connect_actions()
 
-    def _build_header(self) -> QHBoxLayout:
-        header = QHBoxLayout()
+    def _build_header_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("settingsHeaderCard")
+        header = QHBoxLayout(card)
+        header.setContentsMargins(18, 14, 18, 14)
+        header.setSpacing(14)
+
         self._avatar = QLabel()
-        self._avatar.setFixedSize(66, 66)
+        self._avatar.setObjectName("headerAvatarFrame")
+        self._avatar.setFixedSize(72, 72)
         self._avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(self._avatar, 0, Qt.AlignmentFlag.AlignTop)
+        header.addWidget(self._avatar, 0, Qt.AlignmentFlag.AlignVCenter)
+
         info = QVBoxLayout()
-        info.setSpacing(2)
-        title = QLabel("桌宠设置")
+        info.setSpacing(4)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        title = QLabel("桌面宠物 · 偏好设置")
         title.setObjectName("settingsTitle")
-        title.setFont(font(23, QFont.Weight.Black))
-        subtitle = QLabel("人物模型 · 桌面行为 · 数据")
-        subtitle.setObjectName("muted")
-        subtitle.setFont(font(9.5))
+        title.setFont(font(17, QFont.Weight.Black))
+        top_row.addWidget(title)
+        version = QLabel(f"3D v{__version__}")
+        version.setObjectName("versionBadge")
+        version.setFont(font(8.5, QFont.Weight.DemiBold))
+        top_row.addWidget(version)
+        top_row.addStretch(1)
+        info.addLayout(top_row)
+
         self._current_label = QLabel("当前：")
-        self._current_label.setFont(font(10.5, QFont.Weight.DemiBold))
+        self._current_label.setFont(font(10, QFont.Weight.DemiBold))
         self._current_label.setWordWrap(True)
-        self._status_label = QLabel("")
-        self._status_label.setObjectName("muted")
-        self._status_label.setFont(font(9))
-        self._status_label.setWordWrap(True)
-        info.addWidget(title)
-        info.addWidget(subtitle)
-        info.addSpacing(5)
         info.addWidget(self._current_label)
-        info.addWidget(self._status_label)
+
+        self._status_label = QLabel("")
+        self._status_label.setObjectName("statusPill")
+        self._status_label.setFont(font(8.8))
+        self._status_label.setWordWrap(False)
+        self._status_label.setMinimumHeight(24)
+        info.addWidget(self._status_label, 0, Qt.AlignmentFlag.AlignLeft)
+
         header.addLayout(info, 1)
-        version = QLabel(f"v{__version__}")
-        version.setObjectName("muted")
-        version.setFont(font(9))
-        version.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        header.addWidget(version, 0, Qt.AlignmentFlag.AlignTop)
-        return header
+        return card
 
     def _wrap_page(self, page: QWidget) -> QScrollArea:
         scroll = QScrollArea()
@@ -572,9 +632,9 @@ class SettingsDialog(QDialog):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
         self._cards_grid = QGridLayout(self._cards_host)
-        self._cards_grid.setContentsMargins(0, 0, 0, 0)
-        self._cards_grid.setHorizontalSpacing(6)
-        self._cards_grid.setVerticalSpacing(6)
+        self._cards_grid.setContentsMargins(2, 4, 2, 4)
+        self._cards_grid.setHorizontalSpacing(12)
+        self._cards_grid.setVerticalSpacing(12)
         # Backwards-compatible alias for callers that referenced the strip layout.
         self._cards_row = self._cards_grid
         self._cards_scroll.setWidget(self._cards_host)
@@ -710,6 +770,135 @@ class SettingsDialog(QDialog):
         layout.addStretch(1)
         return page
 
+    def _page_ai(self) -> QWidget:
+        import webbrowser
+
+        page = QWidget()
+        page.setObjectName("settingsPageBody")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.setSpacing(12)
+
+        section = QFrame()
+        section.setObjectName("settingsSection")
+        inner = QVBoxLayout(section)
+        inner.setContentsMargins(20, 18, 20, 18)
+        inner.setSpacing(12)
+
+        title = QLabel("☁️ 云端3D 与二次元重绘接口")
+        title.setFont(font(13, QFont.Weight.Bold))
+        inner.addWidget(title)
+
+        optional_note = QLabel(
+            "💡 这里全部可以留空不填！内置 3D 角色、直接导入 .vrm / .glb 以及本地 2D 立绘导入"
+            "均可 100% 离线免费使用；仅当你希望在软件内直接用单张照片调用云端 API 生成时才需要填写。"
+        )
+        optional_note.setObjectName("importTipBanner")
+        optional_note.setFont(font(8.8))
+        optional_note.setWordWrap(True)
+        inner.addWidget(optional_note)
+
+        hint = QLabel(
+            "配置 API Key 后，在「导入新角色」上传单张图片即可调用云端大模型直接生成"
+            "3D 模型（.glb）或高精二次元全身重绘；Key 仅保存在本地 data/settings.json。"
+        )
+        hint.setObjectName("muted")
+        hint.setFont(font(9))
+        hint.setWordWrap(True)
+        inner.addWidget(hint)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
+        form.setColumnStretch(1, 1)
+
+        tripo_lbl = QLabel("Tripo3D API Key")
+        tripo_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._tripo_key_edit = QLineEdit(self.manager.settings.tripo_api_key)
+        self._tripo_key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._tripo_key_edit.setPlaceholderText("tsk_... （用于单图直出3D .glb 模型）")
+        form.addWidget(tripo_lbl, 0, 0)
+        form.addWidget(self._tripo_key_edit, 0, 1)
+
+        hf_lbl = QLabel("HuggingFace Token")
+        hf_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._hf_token_edit = QLineEdit(self.manager.settings.hf_token)
+        self._hf_token_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._hf_token_edit.setPlaceholderText("hf_... （可选，免费账号即可将混元 3D 云端额度提升 5 倍）")
+        form.addWidget(hf_lbl, 1, 0)
+        form.addWidget(self._hf_token_edit, 1, 1)
+
+        img_base_lbl = QLabel("生图 API 地址")
+        img_base_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._img_base_edit = QLineEdit(self.manager.settings.image_api_base)
+        self._img_base_edit.setPlaceholderText("https://api.siliconflow.cn/v1")
+        form.addWidget(img_base_lbl, 2, 0)
+        form.addWidget(self._img_base_edit, 2, 1)
+
+        img_key_lbl = QLabel("生图 API Key")
+        img_key_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._img_key_edit = QLineEdit(self.manager.settings.image_api_key)
+        self._img_key_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._img_key_edit.setPlaceholderText("sk-... （硅基流动 SiliconFlow 或 OpenAI 兼容 Key）")
+        form.addWidget(img_key_lbl, 3, 0)
+        form.addWidget(self._img_key_edit, 3, 1)
+
+        img_model_lbl = QLabel("生图模型名称")
+        img_model_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._img_model_edit = QLineEdit(self.manager.settings.image_api_model)
+        self._img_model_edit.setPlaceholderText("Kwai-Kolors/Kolors 或 black-forest-labs/FLUX.1-dev")
+        form.addWidget(img_model_lbl, 4, 0)
+        form.addWidget(self._img_model_edit, 4, 1)
+        inner.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        save_ai = QPushButton("保存接口配置")
+        save_ai.setObjectName("primary")
+        self._ai_save_status = QLabel("")
+        self._ai_save_status.setObjectName("muted")
+        self._ai_save_status.setFont(font(9))
+
+        def _save_ai_cfg() -> None:
+            self.manager.settings.tripo_api_key = self._tripo_key_edit.text().strip()
+            self.manager.settings.hf_token = self._hf_token_edit.text().strip()
+            self.manager.settings.image_api_base = self._img_base_edit.text().strip() or "https://api.siliconflow.cn/v1"
+            self.manager.settings.image_api_key = self._img_key_edit.text().strip()
+            self.manager.settings.image_api_model = self._img_model_edit.text().strip() or "Kwai-Kolors/Kolors"
+            self.manager.save_settings()
+            self._ai_save_status.setText("✅ 已保存到本地设置")
+
+        save_ai.clicked.connect(_save_ai_cfg)
+        btn_row.addWidget(save_ai)
+        btn_row.addWidget(self._ai_save_status, 1)
+        inner.addLayout(btn_row)
+
+        divider = QFrame()
+        divider.setObjectName("settingsDivider")
+        divider.setFrameShape(QFrame.Shape.HLine)
+        inner.addWidget(divider)
+
+        free_lbl = QLabel("没有 API Key 也能玩3D：用下面免费网页版一键单图生成 .glb 后，点「导入新角色」直接选中即可！")
+        free_lbl.setObjectName("importTipBanner")
+        free_lbl.setFont(font(8.8))
+        free_lbl.setWordWrap(True)
+        inner.addWidget(free_lbl)
+
+        web_row = QHBoxLayout()
+        web_row.setSpacing(10)
+        hunyuan_btn = QPushButton("🌐 打开腾讯混元 3D 官网（免费生成 .glb）")
+        hunyuan_btn.clicked.connect(lambda: webbrowser.open("https://3d.hunyuan.tencent.com/"))
+        tripo_btn = QPushButton("🌐 打开 Tripo3D 官网（免费生成 .glb）")
+        tripo_btn.clicked.connect(lambda: webbrowser.open("https://www.tripo3d.ai/"))
+        web_row.addWidget(hunyuan_btn)
+        web_row.addWidget(tripo_btn)
+        web_row.addStretch(1)
+        inner.addLayout(web_row)
+
+        layout.addWidget(section)
+        layout.addStretch(1)
+        return page
+
     def _page_about(self) -> QWidget:
         page = QWidget()
         page.setObjectName("settingsPageBody")
@@ -724,7 +913,7 @@ class SettingsDialog(QDialog):
         title.setFont(font(13, QFont.Weight.Bold))
         inner.addWidget(title)
         about = QLabel(
-            f"桌角同学 Deskling v{__version__}\n"
+            f"桌面宠物 Deskling v{__version__}\n"
             "完全离线的小桌宠：透明置顶、可拖拽、可投喂、可召唤多位同学。\n"
             "导入的角色只在本机处理，不会上传。"
         )
@@ -801,10 +990,11 @@ class SettingsDialog(QDialog):
             card.setCheckable(True)
             card.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             card.setIcon(self.manager.character_icon(character))
-            card.setIconSize(QSize(44, 44))
-            card.setFont(font(8.6))
-            card.setText(f"{character.name}\n{character.subtitle}")
-            card.setFixedSize(120, 112)
+            card.setIconSize(QSize(64, 64))
+            card.setFont(font(9, QFont.Weight.DemiBold))
+            short_sub = character.subtitle if len(character.subtitle) <= 10 else character.subtitle[:9] + "…"
+            card.setText(f"{character.name}\n{short_sub}")
+            card.setFixedSize(144, 140)
             card.setCursor(Qt.CursorShape.PointingHandCursor)
             lock_note = "系统预置初始角色（不可删除）" if character.is_system else "右键可编辑或删除"
             card.setToolTip(
@@ -828,13 +1018,13 @@ class SettingsDialog(QDialog):
         # The import affordance is always the final cell in reading order.
         self._import_button = QToolButton()
         self._import_button.setObjectName("importCard")
-        self._import_button.setText("➕\n导入新角色")
+        self._import_button.setText("＋\n导入新角色\n照片AI再造 / VRM")
         self._import_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._import_button.setFont(font(9, QFont.Weight.DemiBold))
-        self._import_button.setFixedSize(120, 112)
+        self._import_button.setFont(font(9.2, QFont.Weight.DemiBold))
+        self._import_button.setFixedSize(144, 140)
         self._import_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._import_button.setToolTip(
-            "选一张二次元立绘或人物全身/半身照片，自动去背景并生成新角色卡。"
+            "导入任意人物照片（自动本地 AI 二次元再造 + 2.5D 化）或直接导入 .vrm 3D 二次元模型。"
         )
         self._import_button.clicked.connect(self._on_import_character)
         self._card_widgets.append(self._import_button)
@@ -861,12 +1051,12 @@ class SettingsDialog(QDialog):
         for widget in widgets:
             self._cards_grid.removeWidget(widget)
 
-        card_w, card_h, gap = 120, 112, 6
+        card_w, card_h, gap = 144, 140, 12
         viewport_w = self._cards_scroll.viewport().width()
         if viewport_w <= 0:
             # Before the first show the viewport has no width yet; estimate
             # from the dialog so the initial layout is already multi-column.
-            viewport_w = max(card_w, self.width() - 260)
+            viewport_w = max(card_w, self.width() - 280)
         columns = max(1, (viewport_w + gap) // (card_w + gap))
         for index, widget in enumerate(widgets):
             row, col = divmod(index, columns)
@@ -876,7 +1066,7 @@ class SettingsDialog(QDialog):
         for col in range(self._cards_grid.columnCount()):
             self._cards_grid.setColumnStretch(col, 0)
         self._cards_grid.setColumnStretch(columns, 1)
-        height = rows * card_h + max(0, rows - 1) * gap
+        height = rows * card_h + max(0, rows - 1) * gap + 10
         self._cards_host.setMinimumHeight(height)
         self._cards_host.setMaximumHeight(height)
         self._cards_scroll.setMinimumHeight(height)
@@ -972,6 +1162,82 @@ class SettingsDialog(QDialog):
             self._rebuild_cards()
             self._refresh()
         self._import_status.setText(message)
+        if not ok:
+            return
+
+        gen_mode = info.generation_mode
+        if not gen_mode or gen_mode == "keep":
+            return
+        if gen_mode == "tripo3d" and not self.manager.settings.tripo_api_key.strip():
+            self._prompt_missing_cloud_key("tripo3d")
+            return
+        if gen_mode == "cloud_anime" and not self.manager.settings.image_api_key.strip():
+            self._prompt_missing_cloud_key("cloud_anime")
+            return
+        if gen_mode in {"2d", "local_anime25d"}:
+            try:
+                updated = self.manager.remodel_character_files(slug, generation_mode=gen_mode)
+                _, msg = self.manager.reload_character(updated)
+                self._rebuild_cards()
+                self._refresh()
+                self._import_status.setText(msg)
+            except Exception as exc:
+                QMessageBox.warning(self, "切换模型失败", str(exc))
+            return
+        self._run_remodel_async(slug, gen_mode)
+
+    def _run_remodel_async(self, slug: str, gen_mode: str) -> None:
+        manager = self.manager
+
+        class _RemodelWorker(QThread):
+            progress = pyqtSignal(str)
+            done = pyqtSignal(bool, str, object)
+
+            def run(self) -> None:
+                try:
+                    updated = manager.remodel_character_files(
+                        slug,
+                        generation_mode=gen_mode,
+                        progress_cb=lambda msg: self.progress.emit(str(msg)),
+                    )
+                    self.done.emit(True, "", updated)
+                except Exception as exc:
+                    self.done.emit(False, str(exc), None)
+
+        progress_dlg = QProgressDialog("正在重新生成角色模型，请稍候…", None, 0, 0, self)
+        progress_dlg.setWindowTitle("重新建模中")
+        progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        progress_dlg.setMinimumWidth(360)
+        progress_dlg.setCancelButton(None)
+        progress_dlg.setAutoClose(False)
+        progress_dlg.setAutoReset(False)
+        progress_dlg.show()
+
+        worker = _RemodelWorker(self)
+        self._remodel_worker = worker
+
+        def _on_progress(text: str) -> None:
+            progress_dlg.setLabelText(text)
+            self._import_status.setText(text)
+
+        def _on_done(ok: bool, err: str, updated: object) -> None:
+            progress_dlg.close()
+            progress_dlg.deleteLater()
+            self._remodel_worker = None
+            if ok and updated is not None:
+                _, msg = self.manager.reload_character(updated)
+                self._rebuild_cards()
+                self._refresh()
+                self._import_status.setText(msg)
+            else:
+                msg = f"重新建模失败：{err}"
+                self._import_status.setText(msg)
+                QMessageBox.warning(self, "重新建模失败", msg)
+
+        worker.progress.connect(_on_progress)
+        worker.done.connect(_on_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _confirm_delete_character(self, slug: str) -> None:
         character = self.manager.by_slug.get(slug)
@@ -1060,27 +1326,184 @@ class SettingsDialog(QDialog):
         preview = QPixmap(str(image_path))
         return CharacterImportDialog.ask(self, preview, title="导入新角色")
 
+    def _open_ai_settings_tab(self, focus_field: str = "") -> None:
+        self._nav.setCurrentRow(2)
+        self._pages.setCurrentIndex(2)
+        if focus_field == "tripo" and hasattr(self, "_tripo_key_edit"):
+            self._tripo_key_edit.setFocus()
+        elif focus_field == "image" and hasattr(self, "_img_key_edit"):
+            self._img_key_edit.setFocus()
+
+    def _prompt_missing_cloud_key(self, mode: str) -> None:
+        import webbrowser
+
+        if mode == "tripo3d":
+            title = "需要填写 Tripo3D API Key"
+            body = (
+                "你选择了「Tripo3D 云端单图生成3D 模型」，但尚未配置 Tripo3D API Key。\n\n"
+                "• 已有 Key：点击「去填写 API Key」填入并保存后再生成；\n"
+                "• 不想填 Key：也可以点击「打开免费网页版」去腾讯混元 3D 官网免费单图生成 .glb，"
+                "下载后点「导入新角色」直接选中 .glb 即可！"
+            )
+            focus_field = "tripo"
+            web_url = "https://3d.hunyuan.tencent.com/"
+        else:
+            title = "需要填写云端生图 API Key"
+            body = (
+                "你选择了「云端 AI 二次元全身重绘」，但尚未配置生图 API Key（如硅基流动 SiliconFlow）。\n\n"
+                "• 已有 Key：点击「去填写 API Key」填入并保存后再生成；\n"
+                "• 不想填 Key：重新导入时选择「保留原始 2D 立绘（本地 AI 去背景）」即可完全免费离线使用。"
+            )
+            focus_field = "image"
+            web_url = "https://cloud.siliconflow.cn/"
+
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(title)
+        box.setText(body)
+        go_cfg = box.addButton("去填写 API Key", QMessageBox.ButtonRole.AcceptRole)
+        open_web = box.addButton("打开免费网页版", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is go_cfg:
+            self._open_ai_settings_tab(focus_field)
+        elif clicked is open_web:
+            webbrowser.open(web_url)
+
+    def _run_cloud_import_async(self, source: Path, info: CharacterImportInfo) -> None:
+        from . import packager
+
+        bust_mode = self.manager._posture_to_bust(info.posture)
+        existing_slugs = set(self.manager.by_slug)
+        existing_names = {c.name for c in self.manager.characters}
+        order = max((c.order for c in self.manager.characters), default=0.0)
+        settings = self.manager.settings
+        characters_dir = self.manager.characters_dir
+
+        class _CloudImportWorker(QThread):
+            progress = pyqtSignal(str)
+            done = pyqtSignal(bool, str, object)
+
+            def run(self) -> None:
+                try:
+                    character = packager.package_character(
+                        source,
+                        characters_dir,
+                        existing_slugs=existing_slugs,
+                        existing_names=existing_names,
+                        order=order,
+                        name=info.name,
+                        subtitle=info.subtitle,
+                        bust_mode=bust_mode,
+                        posture="sit" if bust_mode else ("stand" if bust_mode is False else None),
+                        recreate_3d=info.recreate_3d,
+                        anime_style=info.anime_style,
+                        generation_mode=info.generation_mode,
+                        tripo_api_key=settings.tripo_api_key,
+                        hf_token=settings.hf_token,
+                        image_api_key=settings.image_api_key,
+                        image_api_base=settings.image_api_base,
+                        image_api_model=settings.image_api_model,
+                        progress_cb=lambda msg: self.progress.emit(str(msg)),
+                    )
+                    self.done.emit(True, "", character)
+                except Exception as exc:
+                    self.done.emit(False, str(exc), None)
+
+        progress_dlg = QProgressDialog(
+            "正在连接云端 AI 接口，请稍候…",
+            None,
+            0,
+            0,
+            self,
+        )
+        progress_dlg.setWindowTitle("云端生成中")
+        progress_dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        progress_dlg.setMinimumWidth(360)
+        progress_dlg.setCancelButton(None)
+        progress_dlg.setAutoClose(False)
+        progress_dlg.setAutoReset(False)
+        progress_dlg.show()
+
+        worker = _CloudImportWorker(self)
+        self._cloud_worker = worker
+
+        def _on_progress(text: str) -> None:
+            progress_dlg.setLabelText(text)
+            self._import_status.setText(text)
+
+        def _on_done(ok: bool, err: str, character: object) -> None:
+            progress_dlg.close()
+            progress_dlg.deleteLater()
+            self._cloud_worker = None
+            if ok and character is not None:
+                reg_ok, message, reg_char = self.manager.register_imported_character(character)
+                if reg_ok:
+                    self._rebuild_cards()
+                    self._refresh()
+                self._import_status.setText(message)
+                if reg_ok and reg_char is not None:
+                    self.raise_()
+                    self.activateWindow()
+            else:
+                message = f"云端生成失败：{err}"
+                self._import_status.setText(message)
+                QMessageBox.warning(self, "云端生成失败", message)
+
+        worker.progress.connect(_on_progress)
+        worker.done.connect(_on_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
     def _on_import_character(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "导入新角色",
+            "导入新角色（照片 / 立绘 / VRM / GLB 3D模型）",
             "",
-            "图片 (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff);;所有文件 (*)",
+            "图片或 3D 模型 (*.png *.jpg *.jpeg *.bmp *.webp *.vrm *.glb);;3D 模型 (*.vrm *.glb);;图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*)",
         )
         if not path:
             return
-        info = self._ask_character_info(Path(path))
+        source = Path(path)
+        info = self._ask_character_info(source)
         if info is None:
             return
+
+        # Cloud modes only apply to image inputs (direct .vrm / .glb files always import locally)
+        is_image = source.suffix.lower() not in {".vrm", ".glb"}
+        if is_image and info.generation_mode == "free_hunyuan3d":
+            self._run_cloud_import_async(source, info)
+            return
+        if is_image and info.generation_mode == "tripo3d":
+            if not self.manager.settings.tripo_api_key.strip():
+                self._import_status.setText("未填写 Tripo3D API Key，已弹出配置提示。")
+                self._prompt_missing_cloud_key("tripo3d")
+                return
+            self._run_cloud_import_async(source, info)
+            return
+        if is_image and info.generation_mode == "cloud_anime":
+            if not self.manager.settings.image_api_key.strip():
+                self._import_status.setText("未填写云端生图 API Key，已弹出配置提示。")
+                self._prompt_missing_cloud_key("cloud_anime")
+                return
+            self._run_cloud_import_async(source, info)
+            return
+
         ok, message, character = self.manager.import_character(
-            Path(path),
+            source,
             name=info.name,
             subtitle=info.subtitle,
             posture=info.posture,
+            recreate_3d=info.recreate_3d,
+            anime_style=info.anime_style,
+            generation_mode=info.generation_mode,
         )
         if ok:
             self._rebuild_cards()
             self._refresh()
+        else:
+            QMessageBox.warning(self, "导入角色失败", message)
         self._import_status.setText(message)
         if ok and character is not None:
             self.raise_()

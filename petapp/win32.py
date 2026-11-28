@@ -259,3 +259,101 @@ def pet_window_handle(window: "PetWindow") -> int:
         return _hwnd_value(window.winId())
     except Exception:
         return 0
+
+
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_CLOAKED = 14
+_SKIP_CLASSES = {
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "ApplicationFrameWindow",
+}
+
+
+def _dwm_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked = ctypes.c_int(0)
+        dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            ctypes.c_uint(_DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        if cloaked.value != 0:
+            return None
+        rect = wintypes.RECT()
+        res = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            ctypes.c_uint(_DWMWA_EXTENDED_FRAME_BOUNDS),
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if res != 0:
+            if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        return None
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) in physical pixels if window is visible and not minimized."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        h = wintypes.HWND(hwnd)
+        if not _user32.IsWindow(h) or not _user32.IsWindowVisible(h) or _user32.IsIconic(h):
+            return None
+        return _dwm_rect(hwnd)
+    except Exception:
+        return None
+
+
+def visible_window_perches(exclude_hwnds: set[int] | None = None) -> list[tuple[int, int, int, int, int]]:
+    """Enumerate visible top-level app windows in Z-order (topmost first).
+
+    Returns a list of ``(hwnd, left, top, right, bottom)`` in physical pixels,
+    suitable for Desktop-Mate-style window top-edge perching.
+    """
+    if not IS_WINDOWS:
+        return []
+    exclude = exclude_hwnds or set()
+    results: list[tuple[int, int, int, int, int]] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd_raw: int, _lparam: int) -> bool:
+        hwnd = int(hwnd_raw)
+        if hwnd in exclude:
+            return True
+        if not _user32.IsWindowVisible(hwnd_raw) or _user32.IsIconic(hwnd_raw):
+            return True
+        # Skip tool windows / overlays
+        ex_style = _get_long(hwnd, GWL_EXSTYLE)
+        if ex_style & WS_EX_TOOLWINDOW:
+            return True
+        cls_buf = ctypes.create_unicode_buffer(128)
+        _user32.GetClassNameW(hwnd_raw, cls_buf, 128)
+        if cls_buf.value in _SKIP_CLASSES:
+            return True
+        if _user32.GetWindowTextLengthW(hwnd_raw) <= 0:
+            return True
+        rect = _dwm_rect(hwnd)
+        if rect is None:
+            return True
+        left, top, right, bottom = rect
+        if (right - left) < 220 or (bottom - top) < 120 or top < 24:
+            return True
+        results.append((hwnd, left, top, right, bottom))
+        return True
+
+    try:
+        _user32.EnumWindows(enum_proc(_callback), 0)
+    except Exception as exc:
+        log.debug("visible_window_perches failed: %s", exc)
+    return results

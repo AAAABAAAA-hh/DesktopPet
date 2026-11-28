@@ -1,0 +1,143 @@
+{
+  "name": "青岚",
+  "slug": "青岚",
+  "subtitle": "温柔卷发 · 2.5D",
+  "order": 2.0,
+  "scale": 0.72,
+  "temper": 1.0,
+  "accent": "#c98982",
+  "canvas": [
+    360,
+    540
+  ],
+  "head_rect": [
+    0.2778,
+    0.0463,
+    0.4444,
+    0.6444
+  ],
+  "body_rect": [
+    0.4097,
+    0.6676,
+    0.2403,
+    0.3185
+  ],
+  "mouth": [
+    0.5097,
+    0.4898
+  ],
+  "mount_points": {
+    "head_top": {
+      "point": [
+        0.5,
+        0.207407
+      ],
+      "width": 0.435556
+    },
+    "face": {
+      "point": [
+        0.5,
+        0.445852
+      ],
+      "width": 0.382222
+    },
+    "mouth": {
+      "point": [
+        0.5097,
+        0.4898
+      ],
+      "width": 0.12
+    },
+    "hand": {
+      "point": [
+        0.529861,
+        0.763148
+      ],
+      "width": 0.100917
+    }
+  },
+  "bust_mode": false,
+  "posture": "stand",
+  "system": false,
+  "big_head": false,
+  "head_scale": 1.0,
+  "cutout": "rembg",
+  "avatar": "avatar.png",
+  "poses": {
+    "idle": "body.png",
+    "sit": "body.png",
+    "walk_left": "body.png",
+    "walk_right": "body.png",
+    "drag": "body.png"
+  },
+  "layers": {
+    "body": "body.png",
+    "walk": "body.png",
+    "dangle": "body.png"
+  },
+  "expressions": {
+    "normal": "head.png"
+  },
+  "skeleton": "skeleton.json",
+  "parts": {},
+  "rig": {
+    "pivots": {
+      "head": [
+        0.5097,
+        0.6907
+      ]
+    }
+  },
+  "motion": {
+    "idle": {
+      "breath_speed": 1.45,
+      "breath_bob": 2.6,
+      "breath_scale": 0.006,
+      "breath_width": 0.0025,
+      "sway": 0.85,
+      "anchor_bob_hz": 1.3,
+      "anchor_bob": 1.2,
+      "blink_interval": [
+        2.6,
+        6.0
+      ],
+      "blink_duration": 0.13
+    },
+    "tap": {
+      "duration": 0.15,
+      "width": 0.05,
+      "height": 0.05
+    },
+    "drag": {
+      "tilt_gain": 0.012,
+      "tilt_max": 10.0,
+      "tilt_damping": 1.0,
+      "bob_speed": 1.15,
+      "bob": 2.2,
+      "panic_expression": "hit"
+    },
+    "fall": {
+      "tilt": 10.0,
+      "gain": 0.014,
+      "sway": 1.1
+    },
+    "land": {
+      "squash": 0.11,
+      "min": 0.015
+    },
+    "combo": {
+      "threshold": 3,
+      "window": 0.9,
+      "cooldown": 1.8,
+      "mark_seconds": 1.25,
+      "angry_seconds": 2.2
+    },
+    "sleep": {
+      "breath_speed": 1.55,
+      "breath_scale": 0.012,
+      "breath_width": 0.0035
+    }
+  },
+  "rage_threshold": 99.5,
+  "notes": "由通用角色打包器生成：body_full.png 为整张透明立绘，head.png / body.png 共用 720x1080 画布；原图脸部不做任何重绘；skeleton.json 为标准 2D 骨骼/蒙皮网格配置。"
+}

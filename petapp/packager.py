@@ -35,7 +35,7 @@ from typing import Any, Mapping
 from PyQt6.QtCore import QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen
 
-from . import vision
+from . import ai_recreate, cloud_ai, vision
 from .config import CharacterConfig, load_character
 from .motion import MotionProfile
 from .skeleton import build_skeleton
@@ -101,6 +101,15 @@ def package_character(
     big_head: bool | None = None,
     head_scale: float = 1.4,
     ai_cutout: bool | None = None,
+    recreate_3d: bool = False,
+    anime_style: str = "shinkai",
+    generation_mode: str = "",
+    tripo_api_key: str = "",
+    hf_token: str = "",
+    image_api_key: str = "",
+    image_api_base: str = "",
+    image_api_model: str = "",
+    progress_cb: Any = None,
 ) -> CharacterConfig:
     """Build a complete layered character folder and return its config.
 
@@ -127,8 +136,148 @@ def package_character(
     source = Path(source)
     characters_dir = Path(characters_dir)
     if not source.is_file():
-        raise ValueError(f"找不到图片：{source}")
-    image = load_photo(source)
+        raise ValueError(f"找不到文件：{source}")
+
+    # Direct .vrm or .glb 3D model import
+    if source.suffix.lower() in {".vrm", ".glb"}:
+        if name is None:
+            resolved_name = _display_name(source.stem)
+        else:
+            resolved_name = str(name).strip()
+            if not resolved_name:
+                raise ValueError("角色名称不能为空，请填写一个名字。")
+        resolved_name = (resolved_name or "3D新同学")[:24]
+        existing_names_set = set(existing_names or ())
+        if resolved_name in existing_names_set:
+            resolved_name = _unique_name(resolved_name, existing_names_set)
+        resolved_slug = _unique_slug(
+            slug if slug else resolved_name,
+            set(existing_slugs or ()),
+            characters_dir,
+        )
+        if source.suffix.lower() == ".glb":
+            folder = cloud_ai.package_glb_character(
+                source,
+                characters_dir,
+                name=resolved_name,
+                slug=resolved_slug,
+                subtitle=(str(subtitle or "").strip() or "3D GLB 模型")[:60],
+                scale=max(0.45, min(1.35, float(scale))),
+                accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
+            )
+        else:
+            folder = ai_recreate.package_vrm_character(
+                source,
+                characters_dir,
+                name=resolved_name,
+                slug=resolved_slug,
+                subtitle=(str(subtitle or "").strip() or "3D VRM 二次元角色")[:60],
+                scale=max(0.45, min(1.35, float(scale))),
+                accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
+            )
+        return load_character(folder)
+
+    # Zero-key free cloud true 3D .glb generation via public Tencent Hunyuan3D-2 Space
+    if generation_mode == "free_hunyuan3d":
+        if name is None:
+            resolved_name = _display_name(source.stem)
+        else:
+            resolved_name = str(name).strip()
+            if not resolved_name:
+                raise ValueError("角色名称不能为空，请填写一个名字。")
+        resolved_name = (resolved_name or "3D新角色")[:24]
+        existing_names_set = set(existing_names or ())
+        if resolved_name in existing_names_set:
+            resolved_name = _unique_name(resolved_name, existing_names_set)
+        resolved_slug = _unique_slug(
+            slug if slug else resolved_name,
+            set(existing_slugs or ()),
+            characters_dir,
+        )
+        tmp_glb = characters_dir / f"._{resolved_slug}_hunyuan.glb"
+        try:
+            cloud_ai.generate_free_hunyuan3d_glb(
+                source,
+                tmp_glb,
+                hf_token=hf_token,
+                progress_cb=progress_cb,
+            )
+            folder = cloud_ai.package_glb_character(
+                tmp_glb,
+                characters_dir,
+                name=resolved_name,
+                slug=resolved_slug,
+                subtitle=(str(subtitle or "").strip() or "混元 3D 云端生成3D 角色")[:60],
+                scale=max(0.45, min(1.35, float(scale))),
+                accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
+                preview_source=source,
+            )
+        finally:
+            tmp_glb.unlink(missing_ok=True)
+        return load_character(folder)
+
+    # Cloud AI true 3D .glb generation via Tripo3D API
+    if generation_mode == "tripo3d":
+        if name is None:
+            resolved_name = _display_name(source.stem)
+        else:
+            resolved_name = str(name).strip()
+            if not resolved_name:
+                raise ValueError("角色名称不能为空，请填写一个名字。")
+        resolved_name = (resolved_name or "3D新角色")[:24]
+        existing_names_set = set(existing_names or ())
+        if resolved_name in existing_names_set:
+            resolved_name = _unique_name(resolved_name, existing_names_set)
+        resolved_slug = _unique_slug(
+            slug if slug else resolved_name,
+            set(existing_slugs or ()),
+            characters_dir,
+        )
+        tmp_glb = characters_dir / f"._{resolved_slug}_tripo.glb"
+        try:
+            cloud_ai.generate_tripo3d_glb(
+                source,
+                tmp_glb,
+                api_key=tripo_api_key,
+                progress_cb=progress_cb,
+            )
+            folder = cloud_ai.package_glb_character(
+                tmp_glb,
+                characters_dir,
+                name=resolved_name,
+                slug=resolved_slug,
+                subtitle=(str(subtitle or "").strip() or "Tripo3D 云端生成3D 角色")[:60],
+                scale=max(0.45, min(1.35, float(scale))),
+                accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
+                preview_source=source,
+            )
+        finally:
+            tmp_glb.unlink(missing_ok=True)
+        return load_character(folder)
+
+    # Cloud AI full-body 3D-anime redraw via SiliconFlow / OpenAI-compatible Image API
+    if generation_mode == "cloud_anime":
+        tmp_png = characters_dir / f"._cloud_redraw_{source.stem[:12]}.png"
+        try:
+            cloud_ai.generate_cloud_anime_redraw(
+                source,
+                tmp_png,
+                api_key=image_api_key,
+                api_base=image_api_base,
+                model=image_api_model,
+                prompt_hint=str(subtitle or ""),
+                progress_cb=progress_cb,
+            )
+            image = load_photo(tmp_png)
+        finally:
+            tmp_png.unlink(missing_ok=True)
+        # Keep natural full-body 3D proportions & standing roam posture
+        if big_head is None:
+            big_head = False
+        if posture is None:
+            posture = "stand"
+    else:
+        image = load_photo(source)
     if image.width() < 16 or image.height() < 16:
         raise ValueError("这张图片太小了，换一张大一点的立绘或照片吧。")
 
@@ -140,6 +289,9 @@ def package_character(
     else:
         use_ai_cutout = bool(ai_cutout)
     cutout, sticker_mode, cutout_method = _prepare_subject(image, use_ai_cutout)
+    if recreate_3d:
+        cutout = ai_recreate.stylize_anime(cutout, style=anime_style)
+        cutout_method = f"{cutout_method}+anime3d"
     canvas, content = _place_on_canvas(cutout)
     geometry = _measure_layers(canvas)
     head_layer, body_layer = _slice_layers(canvas, geometry)
@@ -288,6 +440,16 @@ def package_character(
             json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        if recreate_3d or generation_mode == "cloud_anime":
+            (folder / "anime25d.json").write_text(
+                json.dumps(
+                    {"mode": "anime25d", "style": "3d_anime" if generation_mode == "cloud_anime" else anime_style},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
         (folder / "config.json").write_text(
             json.dumps(config, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
