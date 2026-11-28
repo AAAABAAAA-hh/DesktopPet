@@ -2,7 +2,7 @@
 
 一个基于 **PyQt6 + Three.js (`@pixiv/three-vrm`)** 的 Windows 透明桌面宠物应用：无边框、透明置顶、支持 3D VRM 角色与 2.5D 立体立绘，具备真实动捕动画、视线追踪、自然贴地阴影、投喂食物互动、柔体拖拽物理与角色自定义导入。
 
-![桌面预览](screenshots/preview.png)
+![桌面预览](screenshots/preview_v2.png)
 
 ---
 
