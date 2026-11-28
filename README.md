@@ -1,6 +1,6 @@
 # 桌面宠物 Deskling
 
-一个基于 **PyQt6 + Three.js (`@pixiv/three-vrm`)** 的 Windows 透明桌面宠物应用：无边框、透明置顶、支持 3D VRM 角色与 2.5D 立体立绘，具备真实动捕动画、视线追踪、自然贴地阴影、投喂食物互动、柔体拖拽物理与角色自定义导入。
+一个基于 **PyQt6 + Three.js (`@pixiv/three-vrm`)** 的 Windows 透明桌面宠物应用：无边框、透明置顶、支持 3D VRM 与 2.5D 立绘角色，具备动捕动画、视线追踪、贴地阴影、投喂互动、柔体拖拽与角色自定义导入。
 
 ![桌面预览](screenshots/preview_v2.png)
 
@@ -31,12 +31,16 @@
 
 ### 安装与运行
 
+最简方式：直接双击根目录的 **`start.bat`**（会自动检测并安装缺失的 Python 依赖，已安装则直接跳过启动）。
+
+或手动命令行运行：
+
 ```powershell
 python -m pip install -r requirements.txt
 python main.py
 ```
 
-或直接双击根目录的 `start.bat` 启动；运行 `create_shortcut.bat` 可在桌面创建带新图标的「桌面宠物」快捷方式。
+运行 `create_shortcut.bat` 可在桌面创建「桌面宠物」快捷方式。
 
 ### 可选：本地 AI 去底依赖
 
