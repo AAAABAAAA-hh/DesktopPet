@@ -1,207 +1,179 @@
-import * as THREE from 'three';
+import {
+  AmbientLight,
+  AnimationMixer,
+  BackSide,
+  Box3,
+  CanvasTexture,
+  Color,
+  DirectionalLight,
+  Euler,
+  Group,
+  HemisphereLight,
+  MathUtils,
+  Mesh,
+  MeshBasicMaterial,
+  NoToneMapping,
+  Object3D,
+  PerspectiveCamera,
+  PlaneGeometry,
+  PMREMGenerator,
+  Quaternion,
+  Scene,
+  SphereGeometry,
+  SRGBColorSpace,
+  TextureLoader,
+  Vector3,
+  WebGLRenderer,
+} from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+import { VRMAnimationLoaderPlugin } from '@pixiv/three-vrm-animation';
+import {
+  clamp,
+  damp,
+  EASE,
+  IDLE_MICRO_NAMES,
+  PoseSmoother,
+  evaluateFramePose,
+  smoothstep,
+} from './pose_engine.js';
+import { applyFeedingIK } from './arm_ik.js';
+import { Anime25DMesh } from './anime25d.js';
+import { BookPropController } from './book_prop.js';
+import { FoodPropController } from './food_prop.js';
+import {
+  applyViewportPadding,
+  clampBoneRotationYXZ,
+  computeCircadianLighting,
+} from './stage_helpers.js';
+import { STATE_MOCAP_MODES, VRMAController } from './vrma_controller.js';
 
 /**
- * Deskling 3D Anime Desktop Pet Renderer (v3)
+ * Deskling 3D Anime Desktop Pet Renderer (v3.1)
  *
- * Key upgrades:
- *   - Mathematical per-model bone axis auto-calibration on load so BOTH
- *     VRM 0.x and VRM 1.0 models ALWAYS lower arms down, lift thighs forward,
- *     bend knees backward, and bend elbows toward the mouth (zero inverted joints!).
- *   - Natural, weighted anime poses for idle, walk, drag (dangling feet +
- *     relaxed knees), fall, landing squat, sit, sleep, eat, pat, and rage.
- *   - 2.5D deformable mesh mode for high-res 2D anime art & local AI recreations.
+ * Modularized into:
+ *   - `pose_engine.js`: zero-GC keyframe tracks & 2nd-order spring smoother
+ *   - `arm_ik.js`: VRM 0.x/1.0-safe analytical 2-bone feeding IK
+ *   - `mixamo_retarget.js`: scale-accurate Mixamo FBX -> VRM retargeting
+ *   - `vrma_controller.js`: deduplicated VRMA/FBX clip loader & clean quaternion slerp
+ *   - `anime25d.js`: 2.5D deformable mesh with full GPU disposal
+ *   - `food_prop.js`: bite-mask held food prop sprite
  */
 
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
+const TEXTURE_PROPS = [
+  'map',
+  'shadeMultiplyTexture',
+  'matcapTexture',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'emissiveMap',
+  'aoMap',
+  'alphaMap',
+  'bumpMap',
+  'specularMap',
+  'lightMap',
+  'envMap',
+];
 
-function damp(current, target, lambda, dt) {
-  return THREE.MathUtils.lerp(current, target, 1 - Math.exp(-lambda * dt));
-}
+const ONESHOT_HAPPY_SET = new Set(['wave', 'dance', 'jump', 'shy', 'bow']);
+const ACTIVE_MODES = new Set(['walk', 'drag', 'fall', 'eat', 'rage']);
 
-class Anime25DMesh {
-  constructor(texture) {
-    this.root = new THREE.Group();
-    const img = texture.image;
-    const aspect = img && img.height ? img.width / img.height : 0.67;
-    const height = 1.50;
-    const width = height * aspect;
-
-    this.geo = new THREE.PlaneGeometry(width, height, 24, 36);
-    this.basePos = new Float32Array(this.geo.attributes.position.array);
-    this.halfH = height / 2;
-    this.halfW = width / 2;
-
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = 4;
-
-    const mat = new THREE.MeshBasicMaterial({
-      map: texture,
-      transparent: true,
-      alphaTest: 0.02,
-      side: THREE.DoubleSide,
-    });
-    this.mesh = new THREE.Mesh(this.geo, mat);
-    this.mesh.position.y = height / 2;
-    this.root.add(this.mesh);
-
-    // Secondary spring-lag channels for soft Live2D-like hanging & walking physics
-    this.dragWeight = 0;
-    this.torsoLag = 0;
-    this.torsoVel = 0;
-    this.legLag = 0;
-    this.legVel = 0;
-    this.vyStretch = 0;
-  }
-
-  update(dt, anim) {
-    const pos = this.geo.attributes.position;
-    const base = this.basePos;
-    const t = anim.time;
-    const breath = Math.sin(t * 2.2);
-    const sway = Math.sin(t * 1.85);
-    const vx = anim.vx || 0;
-    const vy = anim.vy || 0;
-    const isDrag = anim.mode === 'drag' || anim.mode === 'fall';
-
-    this.dragWeight = damp(this.dragWeight, isDrag ? 1.0 : 0.0, 10.0, dt);
-
-    // Coupled 2-stage spring pendulum (torso trails cursor, legs trail torso!)
-    const targetTorso = clamp(-vx * 0.00038, -0.26, 0.26);
-    const tAcc = (targetTorso - this.torsoLag) * 34.0 - this.torsoVel * 6.0;
-    this.torsoVel += tAcc * dt;
-    this.torsoLag = clamp(this.torsoLag + this.torsoVel * dt, -0.32, 0.32);
-
-    const targetLeg = this.torsoLag * 1.45 + (isDrag ? Math.sin(t * 4.4) * 0.045 : 0);
-    const lAcc = (targetLeg - this.legLag) * 20.0 - this.legVel * 4.2;
-    this.legVel += lAcc * dt;
-    this.legLag = clamp(this.legLag + this.legVel * dt, -0.42, 0.42);
-
-    const targetStretch = isDrag ? clamp(-vy * 0.00008, -0.04, 0.06) + 0.025 : 0;
-    this.vyStretch = damp(this.vyStretch, targetStretch, 10.0, dt);
-
-    const wind = clamp(-vx * 0.00022, -0.09, 0.09);
-    const dw = this.dragWeight;
-
-    for (let i = 0; i < pos.count; i++) {
-      const bx = base[i * 3];
-      const by = base[i * 3 + 1];
-      const ny = (by + this.halfH) / (this.halfH * 2); // 0 = feet, 1 = top of head
-      const nx = bx / Math.max(0.01, this.halfW);      // -1 = left, +1 = right
-
-      let dx = 0;
-      let dy = 0;
-      let dz = 0;
-
-      // Subtle 2.5D volume dome
-      const radial = Math.max(0, 1 - (nx * nx * 0.65 + (ny - 0.58) * (ny - 0.58) * 1.4));
-      dz += radial * 0.085;
-
-      // Ultra-subtle torso breathing (feet & head stay calm and steady — no vertical jitter!)
-      const chestWeight = Math.sin(clamp((ny - 0.28) / 0.44, 0, 1) * Math.PI);
-      dy += breath * 0.0045 * chestWeight;
-      dx += nx * breath * 0.005 * chestWeight;
-
-      // Gentle idle sway (fades out during drag so hanging physics owns the motion)
-      const upperWeight = clamp((ny - 0.30) / 0.70, 0, 1);
-      dx += (sway * 0.006 + wind * (1 - dw)) * upperWeight * upperWeight;
-
-      // Live mouse gaze 3D parallax on head/hair
-      const headWeight = clamp((ny - 0.58) / 0.42, 0, 1);
-      dx += anim.lookX * 0.018 * headWeight;
-      dy += anim.lookY * 0.010 * headWeight;
-
-      if (anim.mode === 'walk') {
-        const gait = t * 6.4;
-        const step = Math.sin(gait);
-        const legZone = clamp((0.46 - ny) / 0.46, 0, 1);
-        const side = nx >= 0 ? 1 : -1;
-        // Smooth alternating left/right leg stride + very gentle walk rhythm
-        dy += Math.abs(step) * 0.010 * clamp((ny - 0.10) / 0.90, 0, 1);
-        dx += step * side * 0.026 * legZone * legZone;
-        dz += step * side * 0.045 * legZone;
-      }
-
-      if (dw > 0.005) {
-        // Anchor near collar/head (ny ~ 0.80); lower body curves smoothly like a soft doll!
-        const belowCollar = clamp((0.82 - ny) / 0.82, 0, 1);
-        const midCurve = belowCollar * belowCollar;
-        const lowCurve = belowCollar * belowCollar * belowCollar;
-
-        // S-curve soft-body bend (torso trails cursor, legs trail torso!)
-        dx += (this.torsoLag * midCurve * 0.34 + this.legLag * lowCurve * 0.42) * dw;
-        // Slight vertical stretch & gravity droop when suspended
-        dy -= this.vyStretch * belowCollar * 0.35 * dw;
-
-        // Independent dangling & gentle kicking of left vs right leg (ny < 0.44)
-        const legZone = clamp((0.44 - ny) / 0.44, 0, 1);
-        if (legZone > 0) {
-          const side = nx >= 0 ? 1 : -1;
-          const kick = Math.sin(t * 4.8 + (side > 0 ? 0 : Math.PI));
-          const spread = legZone * legZone;
-          dx += kick * 0.028 * spread * dw;
-          dy += Math.max(0, kick) * 0.022 * spread * dw;
-          dz += kick * 0.065 * spread * dw;
-        }
-
-        // Hair & outer sleeve flutter trailing behind drag velocity
-        const hairZone = clamp((ny - 0.42) / 0.48, 0, 1) * clamp((Math.abs(nx) - 0.22) / 0.78, 0, 1);
-        if (hairZone > 0) {
-          dx += (this.torsoLag * 0.16 + Math.sin(t * 6.5 + ny * 5.0) * 0.010) * hairZone * dw;
-          dz -= Math.abs(this.torsoLag) * 0.08 * hairZone * dw;
-        }
-      }
-
-      pos.setXYZ(i, bx + dx, by + dy, dz);
+function disposeMaterial(mat) {
+  if (!mat) return;
+  for (const prop of TEXTURE_PROPS) {
+    const tex = mat[prop];
+    if (tex && typeof tex.dispose === 'function') {
+      tex.dispose();
     }
-    pos.needsUpdate = true;
-
-    const targetRotY = anim.lookX * 0.16 + (anim.mode === 'walk' ? anim.facingYaw * 0.35 : 0) + this.torsoLag * 0.45 * dw;
-    const targetRotX = -anim.lookY * 0.10 + (isDrag ? 0.08 : 0);
-    this.root.rotation.y = damp(this.root.rotation.y, targetRotY, 8, dt);
-    this.root.rotation.x = damp(this.root.rotation.x, targetRotX, 8, dt);
-    this.root.rotation.z = anim.bodyTiltZ;
-    this.root.scale.set(anim.scaleX, anim.scaleY * (1 + this.vyStretch), 1);
-    this.root.position.y = anim.rootY;
+  }
+  if (typeof mat.dispose === 'function') {
+    mat.dispose();
   }
 }
+
+function disposeObject3D(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+      obj.geometry.dispose();
+    }
+    if (obj.material) {
+      if (Array.isArray(obj.material)) {
+        for (const m of obj.material) disposeMaterial(m);
+      } else {
+        disposeMaterial(obj.material);
+      }
+    }
+  });
+}
+
+// Module-level scratch vectors to eliminate per-frame allocations
+const _pL = new Vector3();
+const _pR = new Vector3();
+const _boxTmp = new Box3();
+const _sizeTmp = new Vector3();
+const _centerTmp = new Vector3();
+const _springForce = new Vector3();
+const _springTarget = new Vector3();
+const _addEuler = new Euler(0, 0, 0, 'YXZ');
+const _addQuat = new Quaternion();
+const _invQuat = new Quaternion();
+const _rimTint = new Color(0xdce6ff);
+
+const FINGER_NAMES = ['Index', 'Middle', 'Ring', 'Little'];
+const FINGER_CASCADE = [0.75, 1.0, 1.22, 1.42];
+const VOWEL_KEYS = ['aa', 'ih', 'ou', 'ee'];
 
 class DesklingStage3D {
   constructor() {
     this.canvas = document.getElementById('stage');
-    this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
-      alpha: true,
-      antialias: true,
-      powerPreference: 'high-performance',
-    });
+    this.renderer = this._createWebGLRenderer();
+    if (!this.renderer) {
+      throw new Error('WebGL context unavailable on this system');
+    }
     this.renderer.setClearColor(0x000000, 0);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.NoToneMapping;
+    // 2x supersampling keeps small desktop pets (hair strands, eyes, outlines) razor-sharp
+    this.renderer.setPixelRatio(Math.min(Math.max(window.devicePixelRatio || 1, 2.0), 2.5));
+    this.renderer.outputColorSpace = SRGBColorSpace;
+    this.renderer.toneMapping = NoToneMapping;
 
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(26, 1, 0.1, 40);
+    this.scene = new Scene();
+    this._studioEnvTarget = this._buildStudioEnvironment();
+    if (this._studioEnvTarget) {
+      this.scene.environment = this._studioEnvTarget.texture;
+    }
+    this.camera = new PerspectiveCamera(26, 1, 0.1, 40);
     this.camera.position.set(0, 0.80, 3.55);
     this.camera.lookAt(0, 0.72, 0);
+    this.viewPad = { left: 0, top: 0, right: 0, bottom: 0 };
 
-    const dirLight = new THREE.DirectionalLight(0xffffff, 1.15);
-    dirLight.position.set(1.2, 2.2, 2.5);
-    this.scene.add(dirLight);
+    // Japanese anime 3-point studio lighting with automatic circadian time-of-day color temperature
+    this.keyLight = new DirectionalLight(0xfff6ec, 1.08);
+    this.keyLight.position.set(1.45, 2.35, 2.65);
+    this.scene.add(this.keyLight);
 
-    const ambient = new THREE.AmbientLight(0xfff6f2, 0.42);
-    this.scene.add(ambient);
+    this.hemiLight = new HemisphereLight(0xf3f7ff, 0xeadcd4, 0.50);
+    this.scene.add(this.hemiLight);
+
+    this.rimLight = new DirectionalLight(0xdce8ff, 0.56);
+    this.rimLight.position.set(-1.6, 1.9, -2.2);
+    this.scene.add(this.rimLight);
+
+    this.ambientLight = new AmbientLight(0xfffaf6, 0.16);
+    this.scene.add(this.ambientLight);
+
+    this._circadianOverrideHour = null;
+    this._circadian = computeCircadianLighting(12);
+    this._lastCircadianTime = -999;
+    this._applyCircadianLighting(true);
 
     this.loader = new GLTFLoader();
     this.loader.register((parser) => new VRMLoaderPlugin(parser));
     this.loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
-    this.texLoader = new THREE.TextureLoader();
+    this.texLoader = new TextureLoader();
 
-    // Soft radial cast shadow + crisp dual foot contact AO shadows (grounded feel!)
+    // Soft radial cast shadow + crisp dual foot contact AO shadows
     this.shadowMesh = this._createContactShadow(0.92, 0.48, 0.56);
     this.scene.add(this.shadowMesh);
     this.lFootShadow = this._createContactShadow(0.24, 0.28, 0.78);
@@ -214,57 +186,38 @@ class DesklingStage3D {
     this.soleOffset = 0.07;
     this.groundOffset = 0;
 
+    this.loadGen = 0;
     this.vrm = null;
     this.glbRoot = null;
+    this.glbBones = null;
+    this.glbHasClip = false;
+    this.glbMixer = null;
     this.anime25d = null;
-    this.mixer = null;
-    this.idleAction = null;
-    this.oneshotAction = null;
-    this.oneshotName = '';
-    this.oneshotRemaining = 0;
-    this.oneshotWeight = 0;
-    this.idleVrmaUrl = null;
-    this.vrmaLibrary = {};
-    this.vrmaClips = {};
-    this.vrmaWeight = 0;
+
+    this.vrma = new VRMAController(this.loader);
+    this.foodProp = new FoodPropController(this.scene);
+    this.bookProp = new BookPropController(this.scene);
     this.nextIdleVariation = 16.0;
 
-    // 3D held food prop (shown in character's right hand when feeding!)
-    this.foodTexCache = {};
-    this.currentFoodUrl = '';
-    const foodMat = new THREE.SpriteMaterial({
-      transparent: true,
-      depthTest: false,
-      depthWrite: false,
-      opacity: 0,
-    });
-    this.foodSprite = new THREE.Sprite(foodMat);
-    this.foodSprite.visible = false;
-    this.foodSprite.renderOrder = 999;
-    this.scene.add(this.foodSprite);
-
-    // Active timed 3D performance action ('wave' | 'dance' | 'stretch' | 'jump' | 'shy' | 'bow')
     this.performName = '';
     this.performTime = 0;
     this.performDuration = 0;
-    // Hang pivot at collar/head (y=1.38) so dragging swings the body & legs
-    // underneath like a hanging doll instead of rocking from the feet like a tumbler!
-    this.hangPivot = new THREE.Group();
+
+    this.hangPivot = new Group();
     this.hangPivot.position.set(0, 1.38, 0);
     this.scene.add(this.hangPivot);
 
-    this.modelRoot = new THREE.Group();
+    this.modelRoot = new Group();
     this.modelRoot.position.set(0, -1.38, 0);
     this.hangPivot.add(this.modelRoot);
 
     this.hangAngle = 0;
     this.hangVel = 0;
 
-    this.lookTarget = new THREE.Object3D();
+    this.lookTarget = new Object3D();
     this.lookTarget.position.set(0, 1.38, 2.6);
     this.scene.add(this.lookTarget);
 
-    // Calibrated per-VRM anatomical sign multipliers (computed on load!)
     this.signs = {
       lShoulderUpZ: 1,
       rShoulderUpZ: -1,
@@ -285,6 +238,7 @@ class DesklingStage3D {
       lFootDownX: 1,
       rFootDownX: 1,
       spineFwdX: 1,
+      spineRollZ: 1,
     };
 
     this.state = {
@@ -300,81 +254,257 @@ class DesklingStage3D {
       patIntensity: 0,
       landSquash: 0,
       foodUrl: '',
+      foodId: '',
       eatProgress: 0,
       foodSpicy: false,
+      speaking: false,
+      speakSeed: 0,
+      voiceEnergy: 0,
+      voiceAa: 0,
+      voiceIh: 0,
+      voiceOu: 0,
+      voiceEe: 0,
+      perched: false,
+      petHeight: 216,
+      interactionZone: '',
+      interactionPulse: 0,
+      interactionSide: 1,
     };
 
-    // Anatomical positive-meaning channels:
-    //   shoulderUp > 0 => lift clavicle/shoulder upward (+Y)
-    //   armDown > 0 => lower arm from T-pose toward body (-Y)
-    //   armFwd  > 0 => pitch lowered arm forward toward camera (+Z) via X
-    //   armHoriz > 0 => swing horizontal/raised arm forward (+Z) via Y
-    //   elbowIn > 0 => bend forearm forward/inward toward chest/mouth
-    //   elbowUp > 0 => tilt forearm upward/inward in Z (for wave/shy)
-    //   wristFlex > 0 => relax/wave wrist naturally
-    //   thighFwd > 0 => lift thigh forward (+Z)
-    //   thighOut > 0 => abduct thigh slightly outward
-    //   kneeBack > 0 => bend knee naturally backward (-Z)
-    //   footDown > 0 => point toes gently downward (plantarflexion)
-    this.smooth = {
-      lookX: 0,
-      lookY: 0,
-      facingYaw: 0,
-      bodyTiltZ: 0,
-      hipX: 0,
-      hipY: 0,
-      rootY: 0,
-      spineFwd: 0,
-      spineYaw: 0,
-      spineRoll: 0,
-      headYaw: 0,
-      headPitch: 0,
-      headRoll: 0,
-      lShoulderUp: -0.05,
-      rShoulderUp: -0.05,
-      lArmDown: 1.34,
-      rArmDown: 1.34,
-      lArmFwd: 0.06,
-      rArmFwd: 0.06,
-      lArmHoriz: 0.08,
-      rArmHoriz: 0.08,
-      lElbowIn: 0.24,
-      rElbowIn: 0.24,
-      lElbowUp: 0,
-      rElbowUp: 0,
-      lWristZ: 0.08,
-      rWristZ: 0.08,
-      lWristY: 0,
-      rWristY: 0,
-      lThighFwd: 0,
-      rThighFwd: 0,
-      lThighOut: 0.03,
-      rThighOut: 0.03,
-      lKneeBack: 0.04,
-      rKneeBack: 0.04,
-      lFootDown: 0,
-      rFootDown: 0,
-      patIntensity: 0,
-    };
+    this.poseSmoother = new PoseSmoother();
+    this.lookX = 0;
+    this.lookY = 0;
+    this.patIntensity = 0;
+    this.interactionPulse = 0;
+    this.walkPhase = 0;
+    this.walkAmp = 0;
+    this.lastMode = 'idle';
+    this.modeElapsed = 0;
+    this.fingerCurl = 0.24;
+    this._springBoneRest = [];
+    this._lastNeckAdd = new Quaternion();
+    this._lastHeadAdd = new Quaternion();
+
+    // Smooth model load / switch fade-in (eliminates initial T-pose or pop-in flash)
+    this.fadeAlpha = 0;
+    this._fadeActive = false;
+    this._fadeDelayFrames = 0;
+    if (this.canvas) {
+      this.canvas.style.opacity = '0';
+    }
+
+    // Procedural idle micro-action scheduler
+    this.idleMicroName = '';
+    this.idleMicroTime = 0;
+    this.idleMicroDuration = 0;
+    this.nextIdleMicro = 6.5 + Math.random() * 4.5;
 
     this.lastNow = performance.now();
+    this.paused = false;
+    this.rafId = 0;
+    this.throttleTimer = 0;
     this.elapsed = 0;
     this.nextBlink = 2.6;
     this.blinkTimer = 0;
     this.blinking = false;
+    this._pendingDoubleBlink = false;
     this._vrmExpressions = {};
+    this._lipVowels = { aa: 0, ih: 0, ou: 0, ee: 0 };
+    this._animFrame = {};
 
     this._onResize();
     window.addEventListener('resize', () => this._onResize());
-    this._animate();
+    document.addEventListener('visibilitychange', () => {
+      this.setPaused(Boolean(document.hidden));
+    });
+    this._scheduleNextFrame(0);
+  }
+
+  _createWebGLRenderer() {
+    const configs = [
+      {
+        canvas: this.canvas,
+        alpha: true,
+        antialias: true,
+        preserveDrawingBuffer: false,
+        powerPreference: 'default',
+      },
+      {
+        canvas: this.canvas,
+        alpha: true,
+        antialias: false,
+        preserveDrawingBuffer: false,
+        powerPreference: 'low-power',
+      },
+    ];
+    let lastErr = null;
+    for (const opts of configs) {
+      try {
+        return new WebGLRenderer(opts);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    console.error('WebGLRenderer creation failed:', lastErr);
+    return null;
+  }
+
+  _cancelScheduledFrame() {
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.throttleTimer) {
+      clearTimeout(this.throttleTimer);
+      this.throttleTimer = 0;
+    }
+  }
+
+  _scheduleNextFrame(delayMs) {
+    if (this.paused) return;
+    if (delayMs > 0) {
+      if (!this.throttleTimer && !this.rafId) {
+        this.throttleTimer = setTimeout(() => {
+          this.throttleTimer = 0;
+          if (!this.paused && !this.rafId) {
+            this.rafId = requestAnimationFrame(() => this._animate());
+          }
+        }, delayMs);
+      }
+    } else if (!this.rafId) {
+      if (this.throttleTimer) {
+        clearTimeout(this.throttleTimer);
+        this.throttleTimer = 0;
+      }
+      this.rafId = requestAnimationFrame(() => this._animate());
+    }
+  }
+
+  setPaused(paused) {
+    const next = Boolean(paused);
+    if (this.paused === next) return;
+    this.paused = next;
+    if (this.paused) {
+      this._cancelScheduledFrame();
+    } else {
+      this.lastNow = performance.now();
+      this._scheduleNextFrame(0);
+    }
+  }
+
+  _buildStudioEnvironment() {
+    // Lightweight procedural soft pastel studio dome for PBR/GLB reflections (zero external HDRI)
+    try {
+      const pmrem = new PMREMGenerator(this.renderer);
+      const envScene = new Scene();
+      const domeGeo = new SphereGeometry(8, 24, 16);
+      const domeCanvas = document.createElement('canvas');
+      domeCanvas.width = 64;
+      domeCanvas.height = 64;
+      const ctx = domeCanvas.getContext('2d');
+      if (ctx) {
+        const grad = ctx.createLinearGradient(0, 0, 0, 64);
+        grad.addColorStop(0.0, '#eef5ff');
+        grad.addColorStop(0.48, '#fff7f0');
+        grad.addColorStop(0.75, '#f2e8e4');
+        grad.addColorStop(1.0, '#d8d0dc');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 64, 64);
+      }
+      const domeTex = new CanvasTexture(domeCanvas);
+      domeTex.colorSpace = SRGBColorSpace;
+      const domeMat = new MeshBasicMaterial({ map: domeTex, side: BackSide });
+      envScene.add(new Mesh(domeGeo, domeMat));
+      const target = pmrem.fromScene(envScene, 0.04);
+      domeGeo.dispose();
+      domeTex.dispose();
+      domeMat.dispose();
+      pmrem.dispose();
+      return target;
+    } catch (_) {
+      return null;
+    }
   }
 
   _onResize() {
     const w = Math.max(16, window.innerWidth);
     const h = Math.max(16, window.innerHeight);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(Math.min(Math.max(window.devicePixelRatio || 1, 2.0), 2.5));
+    applyViewportPadding(this.camera, w, h, this.viewPad);
     this.renderer.setSize(w, h, false);
+  }
+
+  setViewportPadding(pad) {
+    if (!pad || typeof pad !== 'object') return;
+    this.viewPad = {
+      left: Math.max(0, Number(pad.left) || 0),
+      top: Math.max(0, Number(pad.top) || 0),
+      right: Math.max(0, Number(pad.right) || 0),
+      bottom: Math.max(0, Number(pad.bottom) || 0),
+    };
+    this._onResize();
+  }
+
+  setCircadianHour(hour) {
+    this._circadianOverrideHour = Number.isFinite(Number(hour)) ? Number(hour) : null;
+    this._applyCircadianLighting(true);
+  }
+
+  _applyCircadianLighting(force = false) {
+    if (!force && this.elapsed - this._lastCircadianTime < 20.0) return;
+    this._lastCircadianTime = this.elapsed;
+    let hourFloat = this._circadianOverrideHour;
+    if (hourFloat === null) {
+      const now = new Date();
+      hourFloat = now.getHours() + now.getMinutes() / 60.0;
+    }
+    const lit = computeCircadianLighting(hourFloat, this._circadian);
+    this.keyLight.color.copy(lit.keyColor);
+    this.keyLight.intensity = lit.keyInt;
+    this.hemiLight.color.copy(lit.hemiSky);
+    this.hemiLight.groundColor.copy(lit.hemiGround);
+    this.hemiLight.intensity = lit.hemiInt;
+    this.rimLight.color.copy(lit.rimColor);
+    this.rimLight.intensity = lit.rimInt;
+    this.ambientLight.color.copy(lit.ambColor);
+    this.ambientLight.intensity = lit.ambInt;
+    if (this.anime25d && typeof this.anime25d.setAmbientTint === 'function') {
+      this.anime25d.setAmbientTint(lit.tint25d);
+    }
+  }
+
+  _resetFadeIn() {
+    this.fadeAlpha = 0;
+    this._fadeActive = false;
+    this._fadeDelayFrames = 0;
+    if (this.canvas) {
+      this.canvas.style.opacity = '0';
+    }
+  }
+
+  _beginFadeIn() {
+    this.fadeAlpha = 0;
+    this._fadeDelayFrames = 2;
+    this._fadeActive = true;
+    if (this.canvas) {
+      this.canvas.style.opacity = '0';
+    }
+    this._scheduleNextFrame(0);
+  }
+
+  _stepFadeIn(dt) {
+    if (!this._fadeActive || !this.canvas) return;
+    if (this._fadeDelayFrames > 0) {
+      this._fadeDelayFrames--;
+      this.canvas.style.opacity = '0';
+      return;
+    }
+    this.fadeAlpha = clamp(this.fadeAlpha + dt / 0.36, 0, 1);
+    const eased = EASE.outCubic(this.fadeAlpha);
+    this.canvas.style.opacity = eased >= 0.999 ? '1' : eased.toFixed(3);
+    if (this.fadeAlpha >= 1) {
+      this._fadeActive = false;
+    }
   }
 
   _createContactShadow(w = 0.90, h = 0.46, coreAlpha = 0.56) {
@@ -388,90 +518,103 @@ class DesklingStage3D {
     g.addColorStop(1.0, 'rgba(22, 20, 38, 0.0)');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 256, 256);
-    const tex = new THREE.CanvasTexture(c);
-    const mat = new THREE.MeshBasicMaterial({
+    const tex = new CanvasTexture(c);
+    const mat = new MeshBasicMaterial({
       map: tex,
       transparent: true,
       depthWrite: false,
       opacity: 0.52,
     });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    const mesh = new Mesh(new PlaneGeometry(w, h), mat);
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.set(0, 0.004, 0);
     return mesh;
   }
 
   clearModel() {
-    if (this.mixer) {
-      this.mixer.stopAllAction();
-      this.mixer = null;
+    this.loadGen++;
+    this.vrma.detach();
+
+    if (this.glbMixer) {
+      this.glbMixer.stopAllAction();
+      if (this.glbRoot) {
+        this.glbMixer.uncacheRoot(this.glbRoot);
+      }
+      this.glbMixer = null;
     }
-    this.idleAction = null;
-    this.oneshotAction = null;
-    this.oneshotName = '';
-    this.oneshotRemaining = 0;
-    this.oneshotWeight = 0;
-    this.vrmaClips = {};
-    this.vrmaWeight = 0;
-    if (this.foodSprite) {
-      this.foodSprite.visible = false;
+
+    if (this.vrm) {
+      try {
+        VRMUtils.deepDispose(this.vrm.scene);
+      } catch (e) {
+        console.warn('VRM deepDispose warning:', e);
+        disposeObject3D(this.vrm.scene);
+      }
+      this.vrm = null;
     }
+    if (this.glbRoot) {
+      disposeObject3D(this.glbRoot);
+      this.glbRoot = null;
+    }
+    if (this.anime25d) {
+      this.anime25d.dispose();
+      this.anime25d = null;
+    }
+
     while (this.modelRoot.children.length > 0) {
       this.modelRoot.remove(this.modelRoot.children[0]);
     }
-    this.vrm = null;
-    this.glbRoot = null;
-    this.anime25d = null;
+
+    this.foodProp.hide();
+    this.bookProp.hide();
+    this._resetFadeIn();
+    this.walkPhase = 0;
+    this.walkAmp = 0;
+    this._lastNeckAdd.identity();
+    this._lastHeadAdd.identity();
+    this.glbBones = null;
+    this.glbHasClip = false;
     this.performName = '';
     this.performTime = 0;
     this.performDuration = 0;
+    this.idleMicroName = '';
+    this.idleMicroTime = 0;
+    this.idleMicroDuration = 0;
     this._vrmExpressions = {};
+    this._springBoneRest = [];
+    this._lastNeckAdd = new Quaternion();
+    this._lastHeadAdd = new Quaternion();
+    this.fingerCurl = 0.24;
+
+    // Reset all scene/root transforms cleanly between models
+    this.hangPivot.rotation.set(0, 0, 0);
+    this.modelRoot.position.set(0, -1.38, 0);
+    this.modelRoot.rotation.set(0, 0, 0);
+    this.modelRoot.scale.set(1, 1, 1);
+    this.shadowMesh.position.set(0, 0.004, 0);
+    this.shadowMesh.scale.set(1, 1, 1);
+    this.lFootShadow.visible = false;
+    this.rFootShadow.visible = false;
+    this.hangAngle = 0;
+    this.hangVel = 0;
+    this.groundOffset = 0;
+    this.poseSmoother.reset();
+  }
+
+  setIdleVRMA(url) {
+    return this.vrma.setIdleVRMA(url);
   }
 
   setVRMALibrary(map) {
-    if (map && typeof map === 'object') {
-      this.vrmaLibrary = { ...this.vrmaLibrary, ...map };
-    }
+    this.vrma.setVRMALibrary(map);
   }
 
-  async _getVRMAClipByName(name) {
-    if (!this.vrm || !name) return null;
-    if (this.vrmaClips[name]) return this.vrmaClips[name];
-    const url = this.vrmaLibrary[name];
-    if (!url) return null;
-    const clip = await this._loadVRMAClip(url);
-    if (clip) {
-      this.vrmaClips[name] = clip;
-    }
-    return clip;
+  reloadVRMALibrary(idleUrl, map) {
+    return this.vrma.reloadLibrary(idleUrl, map);
   }
 
-  async _startVRMAClip(name, duration = 2.8, loop = false) {
-    if (!this.vrm || !this.mixer) return false;
-    const clip = await this._getVRMAClipByName(name);
-    if (!clip || !this.mixer) return false;
-    if (this.oneshotAction) {
-      this.oneshotAction.fadeOut(0.22);
-    }
-    const action = this.mixer.clipAction(clip);
-    action.reset();
-    action.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
-    action.clampWhenFinished = true;
-    action.setEffectiveWeight(1.0);
-    action.fadeIn(0.22).play();
-    this.oneshotAction = action;
-    this.oneshotName = name;
-    this.oneshotRemaining = loop ? 9999 : Math.max(clip.duration || 2.2, Number(duration) || 2.6);
-    return true;
-  }
-
-  _stopOneshotVRMA() {
-    if (this.oneshotAction) {
-      this.oneshotAction.fadeOut(0.24);
-      this.oneshotAction = null;
-    }
-    this.oneshotName = '';
-    this.oneshotRemaining = 0;
+  playVRMA(url, loop = false) {
+    return this.vrma.playVRMA(url, loop);
   }
 
   triggerAction(name, duration = 2.6) {
@@ -479,17 +622,23 @@ class DesklingStage3D {
       this.performName = '';
       this.performTime = 0;
       this.performDuration = 0;
-      this._stopOneshotVRMA();
+      this.vrma.stopOneshot();
       return;
     }
     const key = String(name);
     const dur = Math.max(1.2, Number(duration) || 2.8);
-    // Prefer real studio VRMA mocap animation whenever available!
-    if (this.vrm && this.vrmaLibrary[key]) {
+    if (this.vrm && this.vrma.hasAvailableClip(key)) {
       this.performName = '';
       this.performTime = 0;
       this.performDuration = 0;
-      this._startVRMAClip(key, dur, false);
+      const gen = this.loadGen;
+      this.vrma.startClip(key, dur, false).then((ok) => {
+        if (!ok && this.vrm && gen === this.loadGen) {
+          this.performName = key;
+          this.performTime = 0;
+          this.performDuration = dur;
+        }
+      });
       return;
     }
     this.performName = key;
@@ -499,6 +648,7 @@ class DesklingStage3D {
 
   async loadGLB(url) {
     this.clearModel();
+    const gen = this.loadGen;
     return new Promise((resolve, reject) => {
       this.loader.load(
         url,
@@ -508,33 +658,41 @@ class DesklingStage3D {
             reject(new Error('Empty GLB scene'));
             return;
           }
-          // Auto-normalize height to ~1.48 units and center feet at y = 0
+          if (gen !== this.loadGen) {
+            disposeObject3D(root);
+            resolve(false);
+            return;
+          }
           root.updateMatrixWorld(true);
-          const box = new THREE.Box3().setFromObject(root);
-          const size = new THREE.Vector3();
-          const center = new THREE.Vector3();
-          box.getSize(size);
-          box.getCenter(center);
-          const maxDim = Math.max(0.1, size.y, size.x * 0.9, size.z * 0.9);
+          _boxTmp.setFromObject(root);
+          _boxTmp.getSize(_sizeTmp);
+          const maxDim = Math.max(0.1, _sizeTmp.y, _sizeTmp.x * 0.9, _sizeTmp.z * 0.9);
           const scale = 1.48 / maxDim;
           root.scale.setScalar(scale);
           root.updateMatrixWorld(true);
-          const normBox = new THREE.Box3().setFromObject(root);
-          const normCenter = new THREE.Vector3();
-          normBox.getCenter(normCenter);
-          root.position.x -= normCenter.x;
-          root.position.z -= normCenter.z;
-          root.position.y -= normBox.min.y;
+          _boxTmp.setFromObject(root);
+          _boxTmp.getCenter(_centerTmp);
+          root.position.x -= _centerTmp.x;
+          root.position.z -= _centerTmp.z;
+          root.position.y -= _boxTmp.min.y;
 
           this.modelRoot.add(root);
+          root.traverse((obj) => {
+            if (obj.isMesh) obj.frustumCulled = false;
+          });
+          this._enhanceMaterials(root);
           this.glbRoot = root;
-          if (gltf.animations && gltf.animations.length > 0) {
-            this.mixer = new THREE.AnimationMixer(root);
-            const act = this.mixer.clipAction(gltf.animations[0]);
+          this.glbHasClip = Boolean(gltf.animations && gltf.animations.length > 0);
+          if (this.glbHasClip) {
+            this.glbMixer = new AnimationMixer(root);
+            const act = this.glbMixer.clipAction(gltf.animations[0]);
             act.play();
           }
+          this.glbBones = this._discoverGLBBones(root);
           this.camera.position.set(0, 0.80, 3.60);
           this.camera.lookAt(0, 0.74, 0);
+          this._onResize();
+          this._beginFadeIn();
           resolve(true);
         },
         undefined,
@@ -543,74 +701,131 @@ class DesklingStage3D {
     });
   }
 
-  async _loadVRMAClip(url) {
-    if (!this.vrm || !url) return null;
-    return new Promise((resolve) => {
-      this.loader.load(
-        url,
-        (gltf) => {
-          const vrmAnims = gltf.userData.vrmAnimations;
-          if (!vrmAnims || !vrmAnims.length) {
-            resolve(null);
-            return;
-          }
-          try {
-            const clip = createVRMAnimationClip(vrmAnims[0], this.vrm);
-            resolve(clip);
-          } catch (e) {
-            console.warn('VRMA clip build error:', e);
-            resolve(null);
-          }
-        },
-        undefined,
-        () => resolve(null)
-      );
+  _discoverGLBBones(root) {
+    const bones = {};
+    const patterns = {
+      hips: [/hips?$/i, /pelvis/i],
+      spine: [/spine1?$/i, /torso/i],
+      head: [/head$/i],
+      leftUpperArm: [/left.*upper.*arm/i, /mixamorig.*leftarm$/i, /upper_arm\.l/i, /arm\.l$/i, /l_upperarm/i],
+      rightUpperArm: [/right.*upper.*arm/i, /mixamorig.*rightarm$/i, /upper_arm\.r/i, /arm\.r$/i, /r_upperarm/i],
+      leftLowerArm: [/left.*forearm/i, /left.*lower.*arm/i, /forearm\.l/i, /l_forearm/i],
+      rightLowerArm: [/right.*forearm/i, /right.*lower.*arm/i, /forearm\.r/i, /r_forearm/i],
+      leftUpperLeg: [/left.*up.*leg/i, /left.*thigh/i, /thigh\.l/i, /l_thigh/i],
+      rightUpperLeg: [/right.*up.*leg/i, /right.*thigh/i, /thigh\.r/i, /r_thigh/i],
+      leftLowerLeg: [/left.*leg$/i, /left.*shin/i, /shin\.l/i, /l_calf/i],
+      rightLowerLeg: [/right.*leg$/i, /right.*shin/i, /shin\.r/i, /r_calf/i],
+    };
+    root.traverse((obj) => {
+      if (!obj.isBone || !obj.name) return;
+      for (const [key, regexes] of Object.entries(patterns)) {
+        if (bones[key]) continue;
+        if (regexes.some((re) => re.test(obj.name))) {
+          bones[key] = {
+            node: obj,
+            baseRot: obj.rotation.clone(),
+          };
+        }
+      }
     });
+    return Object.keys(bones).length > 0 ? bones : null;
   }
 
-  async setIdleVRMA(url) {
-    this.idleVrmaUrl = url;
-    if (!this.vrm || !this.mixer || !url) return;
-    const clip = await this._loadVRMAClip(url);
-    if (!clip || !this.mixer) return;
-    if (this.idleAction) {
-      this.idleAction.stop();
+  _updateGLB(dt, anim) {
+    this.lFootShadow.visible = false;
+    this.rFootShadow.visible = false;
+    if (this.glbMixer) this.glbMixer.update(dt);
+
+    const t = anim.time;
+    let extraYaw = 0;
+    let extraPitch = 0;
+    let extraRoll = 0;
+    let extraY = 0;
+    let extraScaleY = 1.0;
+
+    if (anim.performName && anim.performDuration > 0) {
+      const pt = anim.performTime || 0;
+      const p = clamp(pt / anim.performDuration, 0, 1);
+      const env =
+        Math.sin(Math.min(1, p / 0.14) * Math.PI * 0.5) *
+        Math.sin(Math.min(1, (1 - p) / 0.18) * Math.PI * 0.5);
+      if (anim.performName === 'wave') {
+        extraRoll = Math.sin(pt * 10.0) * 0.08 * env;
+        extraYaw = Math.sin(pt * 5.0) * 0.14 * env;
+      } else if (anim.performName === 'dance') {
+        extraYaw = Math.sin(pt * 3.0) * 0.45 * env;
+        extraRoll = Math.sin(pt * 8.5) * 0.10 * env;
+        extraY = Math.abs(Math.cos(pt * 8.5)) * 0.06 * env;
+      } else if (anim.performName === 'stretch') {
+        extraScaleY = 1.0 + 0.06 * env;
+        extraPitch = -0.14 * env;
+      } else if (anim.performName === 'jump') {
+        if (p < 0.22) {
+          extraScaleY = 1.0 - 0.10 * (p / 0.22);
+        } else if (p < 0.78) {
+          const arc = Math.sin(((p - 0.22) / 0.56) * Math.PI);
+          extraY = arc * 0.30;
+        }
+      } else if (anim.performName === 'shy') {
+        extraYaw = Math.sin(pt * 3.6) * 0.20 * env;
+        extraPitch = 0.12 * env;
+      } else if (anim.performName === 'bow') {
+        extraPitch = 0.42 * env;
+      }
     }
-    this.idleAction = this.mixer.clipAction(clip);
-    this.idleAction.setLoop(THREE.LoopRepeat, Infinity);
-    this.idleAction.setEffectiveWeight(1.0);
-    this.idleAction.play();
-  }
 
-  async playVRMA(url, loop = false) {
-    if (!this.vrm || !this.mixer || !url) return false;
-    const clip = await this._loadVRMAClip(url);
-    if (!clip || !this.mixer) return false;
-    if (this.oneshotAction) {
-      this.oneshotAction.fadeOut(0.25);
+    if (this.glbBones && !this.glbHasClip) {
+      const b = this.glbBones;
+      if (b.head) {
+        b.head.node.rotation.y = b.head.baseRot.y + (anim.headYaw + anim.lookX * 0.26) * 0.7;
+        b.head.node.rotation.x = b.head.baseRot.x + (anim.headPitch - anim.lookY * 0.14) * 0.6;
+        b.head.node.rotation.z = b.head.baseRot.z + anim.headRoll * 0.6;
+      }
+      if (b.spine) {
+        b.spine.node.rotation.x = b.spine.baseRot.x + anim.spineFwd * 0.7;
+        b.spine.node.rotation.y = b.spine.baseRot.y + anim.spineYaw * 0.6;
+        b.spine.node.rotation.z = b.spine.baseRot.z + anim.spineRoll * 0.6;
+      }
+      if (b.leftUpperArm) {
+        b.leftUpperArm.node.rotation.z = b.leftUpperArm.baseRot.z - (anim.lArmDown - 1.34) * 0.85;
+        b.leftUpperArm.node.rotation.x = b.leftUpperArm.baseRot.x - anim.lArmFwd * 0.85;
+      }
+      if (b.rightUpperArm) {
+        b.rightUpperArm.node.rotation.z = b.rightUpperArm.baseRot.z + (anim.rArmDown - 1.34) * 0.85;
+        b.rightUpperArm.node.rotation.x = b.rightUpperArm.baseRot.x - anim.rArmFwd * 0.85;
+      }
+      if (b.leftLowerArm) {
+        b.leftLowerArm.node.rotation.y = b.leftLowerArm.baseRot.y - anim.lElbowIn * 0.6;
+      }
+      if (b.rightLowerArm) {
+        b.rightLowerArm.node.rotation.y = b.rightLowerArm.baseRot.y + anim.rElbowIn * 0.6;
+      }
+      if (b.leftUpperLeg) {
+        b.leftUpperLeg.node.rotation.x = b.leftUpperLeg.baseRot.x - anim.lThighFwd * 0.75;
+      }
+      if (b.rightUpperLeg) {
+        b.rightUpperLeg.node.rotation.x = b.rightUpperLeg.baseRot.x - anim.rThighFwd * 0.75;
+      }
     }
-    const action = this.mixer.clipAction(clip);
-    action.reset();
-    action.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
-    action.clampWhenFinished = false;
-    action.fadeIn(0.25).play();
-    this.oneshotAction = action;
-    return true;
+
+    this.hangPivot.rotation.z = anim.hangAngle;
+    this.modelRoot.rotation.y = anim.facingYaw + anim.lookX * 0.28 + extraYaw;
+    this.modelRoot.rotation.x = -anim.lookY * 0.12 + (anim.mode === 'walk' ? 0.06 : 0) + extraPitch;
+    this.modelRoot.rotation.z = extraRoll;
+    this.modelRoot.position.y = -1.38 + anim.rootY + anim.hipY + extraY;
+    const breath = 1.0 + Math.sin(t * 2.2) * 0.015;
+    this.modelRoot.scale.set(anim.scaleX, anim.scaleY * breath * extraScaleY, anim.scaleX);
+    this.bookProp.update(dt, anim, null, null, this.modelRoot);
   }
 
-  /**
-   * Mathematically probes each key humanoid bone in world space (+Z = forward,
-   * +Y = up) so both VRM 0.x and VRM 1.0 bend every joint in the anatomically
-   * correct direction.
-   */
   _calibrateBoneSigns(vrm) {
     const hum = vrm.humanoid;
     if (!hum) return;
     const get = (n) => hum.getNormalizedBoneNode(n);
-    const wp = (node) => {
-      const v = new THREE.Vector3();
-      if (node) node.getWorldPosition(v);
-      return v;
+    const wp = (node, out) => {
+      out.set(0, 0, 0);
+      if (node) node.getWorldPosition(out);
+      return out;
     };
 
     const probe = (boneName, childName, axis, wantDelta, component) => {
@@ -620,36 +835,29 @@ class DesklingStage3D {
       const orig = bone.rotation[axis];
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
-      const p0 = wp(child);
+      wp(child, _pL);
 
       bone.rotation[axis] = orig + 0.45;
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
-      const p1 = wp(child);
+      wp(child, _pR);
 
       bone.rotation[axis] = orig;
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
 
-      const delta = p1[component] - p0[component];
+      const delta = _pR[component] - _pL[component];
       if (Math.abs(delta) < 1e-4) return 1;
       return Math.sign(delta) === Math.sign(wantDelta) ? 1 : -1;
     };
 
-    // Shoulders up: upperArm moves UP (+Y)
     this.signs.lShoulderUpZ = probe('leftShoulder', 'leftUpperArm', 'z', 1, 'y');
     this.signs.rShoulderUpZ = probe('rightShoulder', 'rightUpperArm', 'z', 1, 'y');
-
-    // Arms down: hand moves DOWN (-Y)
     this.signs.lArmDownZ = probe('leftUpperArm', 'leftHand', 'z', -1, 'y');
     this.signs.rArmDownZ = probe('rightUpperArm', 'rightHand', 'z', -1, 'y');
-
-    // Horizontal forward swing in T-pose (Y axis): hand moves FORWARD (+Z)
     this.signs.lArmHorizY = probe('leftUpperArm', 'leftHand', 'y', 1, 'z');
     this.signs.rArmHorizY = probe('rightUpperArm', 'rightHand', 'y', 1, 'z');
 
-    // Lowered-arm forward pitch (X axis in 'XYZ' order):
-    // Must lower the arm first so X rotates the hanging arm forward (+Z) instead of twisting in place!
     const probeLoweredArmFwd = (boneName, childName, downSign) => {
       const bone = get(boneName);
       const child = get(childName);
@@ -661,51 +869,42 @@ class DesklingStage3D {
       bone.rotation.x = 0;
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
-      const p0 = wp(child);
+      wp(child, _pL);
 
       bone.rotation.x = 0.45;
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
-      const p1 = wp(child);
+      wp(child, _pR);
 
       bone.rotation.x = origX;
       bone.rotation.z = origZ;
       vrm.update(0);
       vrm.scene.updateMatrixWorld(true);
 
-      const delta = p1.z - p0.z;
+      const delta = _pR.z - _pL.z;
       if (Math.abs(delta) < 1e-4) return -1;
       return delta > 0 ? 1 : -1;
     };
     this.signs.lArmFwdX = probeLoweredArmFwd('leftUpperArm', 'leftHand', this.signs.lArmDownZ);
     this.signs.rArmFwdX = probeLoweredArmFwd('rightUpperArm', 'rightHand', this.signs.rArmDownZ);
 
-    // Elbow bend inward/forward: hand moves FORWARD (+Z)
     this.signs.lElbowInY = probe('leftLowerArm', 'leftHand', 'y', 1, 'z');
     this.signs.rElbowInY = probe('rightLowerArm', 'rightHand', 'y', 1, 'z');
-
-    // Thigh forward: knee (lowerLeg) moves FORWARD (+Z)
     this.signs.lThighFwdX = probe('leftUpperLeg', 'leftLowerLeg', 'x', 1, 'z');
     this.signs.rThighFwdX = probe('rightUpperLeg', 'rightLowerLeg', 'x', 1, 'z');
-
-    // Thigh outward abduction: left knee moves +X, right knee moves -X
     this.signs.lThighOutZ = probe('leftUpperLeg', 'leftLowerLeg', 'z', 1, 'x');
     this.signs.rThighOutZ = probe('rightUpperLeg', 'rightLowerLeg', 'z', -1, 'x');
-
-    // Knee bend backward: foot moves BACKWARD (-Z)
     this.signs.lKneeBackX = probe('leftLowerLeg', 'leftFoot', 'x', -1, 'z');
     this.signs.rKneeBackX = probe('rightLowerLeg', 'rightFoot', 'x', -1, 'z');
-
-    // Foot toes down: toes move DOWN (-Y)
     this.signs.lFootDownX = probe('leftFoot', 'leftToes', 'x', -1, 'y');
     this.signs.rFootDownX = probe('rightFoot', 'rightToes', 'x', -1, 'y');
-
-    // Spine lean forward: head moves FORWARD (+Z)
     this.signs.spineFwdX = probe('spine', 'head', 'x', 1, 'z');
+    this.signs.spineRollZ = probe('spine', 'head', 'z', -1, 'x');
   }
 
   async loadVRM(url) {
     this.clearModel();
+    const gen = this.loadGen;
     return new Promise((resolve, reject) => {
       this.loader.load(
         url,
@@ -715,9 +914,23 @@ class DesklingStage3D {
             reject(new Error('GLTF does not contain VRM data'));
             return;
           }
+          if (gen !== this.loadGen) {
+            try {
+              VRMUtils.deepDispose(vrm.scene);
+            } catch (_) {
+              disposeObject3D(vrm.scene);
+            }
+            resolve(false);
+            return;
+          }
+
           VRMUtils.removeUnnecessaryVertices(gltf.scene);
           if (typeof VRMUtils.combineSkeletons === 'function') {
-            VRMUtils.combineSkeletons(gltf.scene);
+            try {
+              VRMUtils.combineSkeletons(gltf.scene);
+            } catch (e) {
+              console.warn('combineSkeletons skipped for VRM:', e);
+            }
           }
 
           if (vrm.meta?.metaVersion === '0') {
@@ -725,30 +938,31 @@ class DesklingStage3D {
           }
 
           vrm.scene.updateMatrixWorld(true);
-          const box = new THREE.Box3().setFromObject(vrm.scene);
-          const size = new THREE.Vector3();
-          box.getSize(size);
-          const height = Math.max(0.2, size.y);
+          _boxTmp.setFromObject(vrm.scene);
+          _boxTmp.getSize(_sizeTmp);
+          const height = Math.max(0.2, _sizeTmp.y);
           const scale = 1.52 / height;
           vrm.scene.scale.setScalar(scale);
           vrm.scene.updateMatrixWorld(true);
-          const normBox = new THREE.Box3().setFromObject(vrm.scene);
-          vrm.scene.position.y -= normBox.min.y;
+          _boxTmp.setFromObject(vrm.scene);
+          vrm.scene.position.y -= _boxTmp.min.y;
 
           this.modelRoot.add(vrm.scene);
+          vrm.scene.traverse((obj) => {
+            if (obj.isMesh) obj.frustumCulled = false;
+          });
+          this._enhanceMaterials(vrm.scene);
           this.vrm = vrm;
-          this.mixer = new THREE.AnimationMixer(vrm.scene);
           this._calibrateBoneSigns(vrm);
-          // Calibrate ankle-to-sole height for exact foot-to-floor ground pinning!
+          this._snapshotSpringBones(vrm);
+
           this.modelRoot.updateMatrixWorld(true);
           const lf = vrm.humanoid?.getNormalizedBoneNode('leftFoot');
           const rf = vrm.humanoid?.getNormalizedBoneNode('rightFoot');
-          const vL = new THREE.Vector3();
-          const vR = new THREE.Vector3();
           if (lf && rf) {
-            lf.getWorldPosition(vL);
-            rf.getWorldPosition(vR);
-            this.soleOffset = clamp(Math.min(vL.y, vR.y), 0.02, 0.16);
+            lf.getWorldPosition(_pL);
+            rf.getWorldPosition(_pR);
+            this.soleOffset = clamp(Math.min(_pL.y, _pR.y), 0.02, 0.16);
           } else {
             this.soleOffset = 0.07;
           }
@@ -757,12 +971,13 @@ class DesklingStage3D {
             vrm.lookAt.target = this.lookTarget;
           }
           this._curlFingersNaturally(vrm);
-          if (this.idleVrmaUrl) {
-            this.setIdleVRMA(this.idleVrmaUrl);
-          }
+          this.vrma.attachVRM(vrm);
+          this.vrma.snapshotFingerRestPose(vrm);
 
           this.camera.position.set(0, 0.80, 3.55);
           this.camera.lookAt(0, 0.72, 0);
+          this._onResize();
+          this._beginFadeIn();
           resolve(true);
         },
         undefined,
@@ -771,16 +986,28 @@ class DesklingStage3D {
     });
   }
 
-  async loadAnime25D(imageUrl) {
+  async loadAnime25D(imageUrl, faceRig = null) {
     this.clearModel();
+    const gen = this.loadGen;
     return new Promise((resolve, reject) => {
       this.texLoader.load(
         imageUrl,
         (tex) => {
-          this.anime25d = new Anime25DMesh(tex);
+          if (gen !== this.loadGen) {
+            tex.dispose();
+            resolve(false);
+            return;
+          }
+          this.anime25d = new Anime25DMesh(tex, faceRig);
+          if (typeof this.anime25d.setAmbientTint === 'function') {
+            this.anime25d.setAmbientTint(this._circadian.tint25d);
+          }
           this.modelRoot.add(this.anime25d.root);
-          this.camera.position.set(0, 0.76, 3.45);
-          this.camera.lookAt(0, 0.75, 0);
+          // Match VRM camera framing 1:1 so 2.5D & 3D pets share the exact same scale
+          this.camera.position.set(0, 0.80, 3.55);
+          this.camera.lookAt(0, 0.72, 0);
+          this._onResize();
+          this._beginFadeIn();
           resolve(true);
         },
         undefined,
@@ -789,19 +1016,186 @@ class DesklingStage3D {
     });
   }
 
-  _curlFingersNaturally(vrm) {
-    const hum = vrm.humanoid;
-    if (!hum) return;
-    const fingers = ['Index', 'Middle', 'Ring', 'Little'];
-    for (const side of ['left', 'right']) {
-      const sign = side === 'left' ? this.signs.lArmDownZ : this.signs.rArmDownZ;
-      for (const f of fingers) {
-        const p = hum.getNormalizedBoneNode(`${side}${f}Proximal`);
-        const m = hum.getNormalizedBoneNode(`${side}${f}Intermediate`);
-        if (p) p.rotation.z = sign * 0.18;
-        if (m) m.rotation.z = sign * 0.24;
+  _enhanceMaterials(root) {
+    if (!root) return;
+    const maxAniso = Math.min(8, this.renderer?.capabilities?.getMaxAnisotropy?.() || 4);
+    root.traverse((obj) => {
+      if (!obj.isMesh || !obj.material) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        // Enable crisp anisotropic filtering on every texture slot to eliminate small-scale blur/shimmer
+        for (const prop of TEXTURE_PROPS) {
+          const tex = mat[prop];
+          if (tex && tex.isTexture && tex.anisotropy < maxAniso) {
+            tex.anisotropy = maxAniso;
+            tex.needsUpdate = true;
+          }
+        }
+        // MToon (VRM 0.x / 1.0): luminous cel-shading, subtle sky rim, refined linework
+        if (mat.isMToonMaterial || 'parametricRimColorFactor' in mat) {
+          if (typeof mat.giEqualizationFactor === 'number' && mat.giEqualizationFactor < 0.36) {
+            mat.giEqualizationFactor = 0.36;
+          }
+          if (typeof mat.outlineWidthFactor === 'number' && mat.outlineWidthFactor > 0.0028) {
+            mat.outlineWidthFactor = 0.0028;
+          }
+          if (mat.parametricRimColorFactor && typeof mat.parametricRimColorFactor.getHSL === 'function') {
+            const lum =
+              mat.parametricRimColorFactor.r * 0.299 +
+              mat.parametricRimColorFactor.g * 0.587 +
+              mat.parametricRimColorFactor.b * 0.114;
+            if (lum < 0.08) {
+              mat.parametricRimColorFactor.copy(_rimTint).multiplyScalar(0.26);
+              if (typeof mat.parametricRimFresnelPowerFactor === 'number') {
+                mat.parametricRimFresnelPowerFactor = 3.8;
+              }
+              if (typeof mat.parametricRimLiftFactor === 'number') {
+                mat.parametricRimLiftFactor = 0.12;
+              }
+              if (typeof mat.rimLightingMixFactor === 'number') {
+                mat.rimLightingMixFactor = 0.65;
+              }
+            }
+          }
+          mat.needsUpdate = true;
+        } else if (mat.isMeshStandardMaterial) {
+          // Soft studio anime finish for non-MToon PBR VRM/GLB meshes
+          if (typeof mat.roughness === 'number' && mat.roughness < 0.52) {
+            mat.roughness = 0.56;
+          }
+          if (typeof mat.metalness === 'number' && mat.metalness > 0.25) {
+            mat.metalness = 0.16;
+          }
+          if (typeof mat.envMapIntensity === 'number') {
+            mat.envMapIntensity = 0.72;
+          }
+          mat.needsUpdate = true;
+        }
+      }
+    });
+  }
+
+  _snapshotSpringBones(vrm) {
+    this._springBoneRest = [];
+    this._lastNeckAdd = new Quaternion();
+    this._lastHeadAdd = new Quaternion();
+    const mgr = vrm?.springBoneManager;
+    if (!mgr || !mgr.joints) return;
+    for (const joint of mgr.joints) {
+      if (!joint?.settings?.gravityDir) continue;
+      this._springBoneRest.push({
+        joint,
+        dir: joint.settings.gravityDir.clone(),
+        power: Number.isFinite(joint.settings.gravityPower) ? joint.settings.gravityPower : 0.5,
+      });
+    }
+  }
+
+  _updateSpringBoneForces(anim) {
+    if (!this._springBoneRest.length) return;
+    const t = anim.time;
+    const mode = anim.mode;
+    const isAir = mode === 'drag' || mode === 'fall';
+    const windX = clamp(-(anim.vx || 0) * 0.0014, -1.6, 1.6);
+    const breezeX = Math.sin(t * 0.95) * 0.12 + Math.sin(t * 2.15) * 0.05;
+    const breezeZ = Math.cos(t * 0.72) * 0.08;
+    const updraftY = isAir ? clamp((anim.vy || 0) * 0.0011, -0.35, 1.1) : 0;
+    const patRustle = (anim.patIntensity || 0) * Math.sin(t * 14.0) * 0.28;
+    const squashLift = (anim.landSquash || 0) * 2.2;
+
+    _springForce.set(
+      windX + breezeX + patRustle,
+      updraftY + squashLift,
+      breezeZ + (mode === 'walk' ? -0.22 : 0)
+    );
+
+    for (let i = 0; i < this._springBoneRest.length; i++) {
+      const rec = this._springBoneRest[i];
+      const settings = rec.joint.settings;
+      if (!settings?.gravityDir) continue;
+      _springTarget.copy(rec.dir).multiplyScalar(rec.power).add(_springForce);
+      const len = _springTarget.length();
+      if (len > 1e-4) {
+        settings.gravityDir.copy(_springTarget).multiplyScalar(1 / len);
+        settings.gravityPower = clamp(len, 0.05, 3.2);
+      } else {
+        settings.gravityDir.copy(rec.dir);
+        settings.gravityPower = rec.power;
       }
     }
+  }
+
+  _curlFingersNaturally(vrm, curlAmount = 0.24, blend = 1.0) {
+    const hum = vrm.humanoid;
+    if (!hum) return;
+    for (const side of ['left', 'right']) {
+      const sign = side === 'left' ? this.signs.lArmDownZ : this.signs.rArmDownZ;
+      for (let fi = 0; fi < FINGER_NAMES.length; fi++) {
+        const f = FINGER_NAMES[fi];
+        const c = curlAmount * FINGER_CASCADE[fi];
+        const p = hum.getNormalizedBoneNode(`${side}${f}Proximal`);
+        const m = hum.getNormalizedBoneNode(`${side}${f}Intermediate`);
+        const d = hum.getNormalizedBoneNode(`${side}${f}Distal`);
+        if (p) p.rotation.z = MathUtils.lerp(p.rotation.z, sign * c * 0.72, blend);
+        if (m) m.rotation.z = MathUtils.lerp(m.rotation.z, sign * c * 1.05, blend);
+        if (d) d.rotation.z = MathUtils.lerp(d.rotation.z, sign * c * 0.65, blend);
+      }
+      const thumbP = hum.getNormalizedBoneNode(`${side}ThumbProximal`);
+      const thumbD = hum.getNormalizedBoneNode(`${side}ThumbDistal`);
+      if (thumbP) thumbP.rotation.y = MathUtils.lerp(thumbP.rotation.y, -sign * curlAmount * 0.35, blend);
+      if (thumbD) thumbD.rotation.y = MathUtils.lerp(thumbD.rotation.y, -sign * curlAmount * 0.45, blend);
+    }
+  }
+
+  _targetFingerCurl(anim) {
+    if (anim.mode === 'rage') return 0.96;
+    if (anim.performName === 'wave' || anim.performName === 'stretch' || anim.performName === 'jump') return 0.08;
+    if (anim.mode === 'drag' || anim.performName === 'shy') return 0.52;
+    if (anim.mode === 'sleep') return 0.42;
+    if (anim.mode === 'study') return 0.38;
+    if (anim.mode === 'walk') return 0.30;
+    return 0.24 + Math.sin(anim.time * 1.95) * 0.03;
+  }
+
+  _computeLipSync(anim) {
+    const out = this._lipVowels;
+    if (anim.mode === 'sleep' || anim.mode === 'eat' || anim.mode === 'rage') {
+      out.aa = 0;
+      out.ih = 0;
+      out.ou = 0;
+      out.ee = 0;
+      return out;
+    }
+    const vEnergy = clamp(anim.voiceEnergy || 0, 0, 1);
+    if (vEnergy > 0.02) {
+      // Real-time audio-energy & formant-band visemes from TTS or character voice WAV
+      const boost = 0.88;
+      out.aa = clamp((anim.voiceAa || vEnergy * 0.7) * boost, 0, 0.92);
+      out.ih = clamp((anim.voiceIh || 0) * boost, 0, 0.72);
+      out.ou = clamp((anim.voiceOu || 0) * boost, 0, 0.78);
+      out.ee = clamp((anim.voiceEe || 0) * boost, 0, 0.74);
+      return out;
+    }
+    if (!anim.speaking) {
+      out.aa = 0;
+      out.ih = 0;
+      out.ou = 0;
+      out.ee = 0;
+      return out;
+    }
+    const seed = (anim.speakSeed || 17) * 0.071;
+    const t = anim.time;
+    // Syllable rhythm with natural brief pauses between words/phrases
+    const phraseGate = smoothstep(-0.35, 0.25, Math.sin(t * 2.1 + seed));
+    const syll = Math.max(0, Math.sin(t * 11.5 + seed * 3.1));
+    const amp = syll * phraseGate * 0.58;
+    const idx = Math.floor(Math.abs(t * 5.2 + seed * 11.0)) % VOWEL_KEYS.length;
+    for (let i = 0; i < VOWEL_KEYS.length; i++) {
+      const k = VOWEL_KEYS[i];
+      out[k] = i === idx ? amp : (i === (idx + 1) % VOWEL_KEYS.length ? amp * 0.25 : 0);
+    }
+    return out;
   }
 
   updateState(patch) {
@@ -822,16 +1216,25 @@ class DesklingStage3D {
     if (!this.blinking) return 0.0;
 
     this.blinkTimer += dt;
-    const closeT = 0.06;
-    const holdT = 0.03;
-    const openT = 0.09;
+    const closeT = 0.055;
+    const holdT = 0.025;
+    const openT = 0.085;
     if (this.blinkTimer < closeT) return this.blinkTimer / closeT;
     if (this.blinkTimer < closeT + holdT) return 1.0;
     if (this.blinkTimer < closeT + holdT + openT) {
       return 1.0 - (this.blinkTimer - closeT - holdT) / openT;
     }
     this.blinking = false;
-    this.nextBlink = 2.5 + Math.random() * 3.2;
+    if (this._pendingDoubleBlink) {
+      this._pendingDoubleBlink = false;
+      this.nextBlink = 2.6 + Math.random() * 3.4;
+    } else if (Math.random() < 0.22) {
+      // Natural playful double-blink
+      this._pendingDoubleBlink = true;
+      this.nextBlink = 0.13;
+    } else {
+      this.nextBlink = 2.5 + Math.random() * 3.2;
+    }
     return 0.0;
   }
 
@@ -841,21 +1244,20 @@ class DesklingStage3D {
     const hum = vrm.humanoid;
     const getBone = (name) => hum?.getNormalizedBoneNode(name);
     const s = this.signs;
+    const slerpBone = VRMAController.slerpBoneEuler;
 
     this.lookTarget.position.set(
-      anim.lookX * 1.5,
-      1.36 + anim.lookY * 0.85,
-      2.6
+      anim.lookX * 0.85,
+      (anim.mode === 'study' ? 1.08 : 1.36) + anim.lookY * (anim.mode === 'study' ? 0.30 : 0.55),
+      2.8
     );
 
     this.hangPivot.rotation.z = anim.hangAngle;
     this.modelRoot.rotation.y = anim.facingYaw;
     this.modelRoot.rotation.z = 0;
-    // Keep 3D VRM scale clean (landing uses real knee squat, not pancake squash!)
     const sx = 1 + (anim.scaleX - 1) * 0.35;
     const sy = 1 + (anim.scaleY - 1) * 0.35;
     this.modelRoot.scale.set(sx, sy, sx);
-    // Keep groundOffset applied continuously BEFORE vrm.update(dt) so SpringBones never jitter!
     this.modelRoot.position.y = -1.38 + anim.rootY + this.groundOffset;
 
     const hips = getBone('hips');
@@ -879,164 +1281,317 @@ class DesklingStage3D {
     const rFoot = getBone('rightFoot');
 
     const breath = Math.sin(this.elapsed * 2.0);
+    // Prefer dedicated procedural perched sit on window ledges and study reading/page-turn pose
+    const preferProceduralSit = anim.mode === 'sit' && anim.perched;
+    const modeHasMocap =
+      !preferProceduralSit &&
+      STATE_MOCAP_MODES.has(anim.mode) &&
+      this.vrma.hasAvailableClip(anim.mode);
 
-    // Manage mode-driven VRMA clips (rage -> angry.vrma, study -> thinking.vrma)
-    // and cancel one-shot VRMA clips when entering physical movement/eat states.
-    if (this.oneshotAction) {
-      if (['walk', 'drag', 'fall', 'sit', 'sleep', 'eat'].includes(anim.mode)) {
-        this._stopOneshotVRMA();
+    if (modeHasMocap) {
+      if (this.vrma.oneshotName !== anim.mode && !this.vrma.isPending(anim.mode)) {
+        this.vrma.startClip(anim.mode, 4.0, true);
+      }
+      if (anim.mode === 'walk' && this.vrma.oneshotAction && this.vrma.oneshotName === 'walk') {
+        this.vrma.oneshotAction.timeScale = clamp(0.30 + (anim.walkAmp || 0) * 0.78, 0.25, 1.35);
+      }
+    } else if (this.vrma.oneshotAction) {
+      this.vrma.oneshotAction.timeScale = 1.0;
+      if (STATE_MOCAP_MODES.has(anim.mode)) {
+        this.vrma.stopOneshot();
       } else if (anim.mode === 'idle') {
-        this.oneshotRemaining -= dt;
-        if (this.oneshotRemaining <= 0) {
-          this._stopOneshotVRMA();
+        if (STATE_MOCAP_MODES.has(this.vrma.oneshotName)) {
+          this.vrma.stopOneshot();
+        } else {
+          this.vrma.oneshotRemaining -= dt;
+          if (this.vrma.oneshotRemaining <= 0.24) {
+            this.vrma.stopOneshot();
+          }
         }
       }
     }
-    if (anim.mode === 'rage' && this.vrmaLibrary.rage && this.oneshotName !== 'rage') {
-      this._startVRMAClip('rage', 4.0, true);
-    } else if (anim.mode === 'study' && this.vrmaLibrary.study && this.oneshotName !== 'study') {
-      this._startVRMAClip('study', 4.0, true);
-    } else if (anim.mode === 'idle' && (this.oneshotName === 'rage' || this.oneshotName === 'study')) {
-      this._stopOneshotVRMA();
-    }
 
-    // Periodic natural idle micro-animations (lookaround / relax) like Desktop Mate!
-    if (anim.mode === 'idle' && !anim.performing && !this.oneshotAction && (this.state.landSquash || 0) < 0.01) {
+    // CRITICAL: Undo previous frame's additive mouse-tracking quaternion BEFORE
+    // AnimationMixer updates, and reset head/neck to identity when the active VRMA
+    // clip does not animate them (e.g. idle_loop.vrma has no `head` track!).
+    // Prevents frame-over-frame rotation accumulation (360-deg head spin bug!).
+    if (neck) {
+      if (this.vrma.hasActiveTrack('neck')) {
+        _invQuat.copy(this._lastNeckAdd).invert();
+        neck.quaternion.premultiply(_invQuat);
+      } else {
+        neck.quaternion.identity();
+      }
+    }
+    if (head) {
+      if (this.vrma.hasActiveTrack('head')) {
+        _invQuat.copy(this._lastHeadAdd).invert();
+        head.quaternion.premultiply(_invQuat);
+      } else {
+        head.quaternion.identity();
+      }
+    }
+    this._lastNeckAdd.identity();
+    this._lastHeadAdd.identity();
+
+    if (
+      anim.mode === 'idle' &&
+      !anim.performing &&
+      !this.idleMicroName &&
+      !this.vrma.oneshotAction &&
+      (this.state.landSquash || 0) < 0.01
+    ) {
       this.nextIdleVariation -= dt;
       if (this.nextIdleVariation <= 0) {
-        this.nextIdleVariation = 15.0 + Math.random() * 10.0;
-        const pick = Math.random() < 0.55 ? 'lookaround' : 'bow';
-        if (this.vrmaLibrary[pick]) {
-          this._startVRMAClip(pick, 3.4, false);
+        // Gentle periodic bow/relax only (avoid extreme 118-deg lookaround.vrma neck twist)
+        this.nextIdleVariation = 22.0 + Math.random() * 12.0;
+        if (this.vrma.hasAvailableClip('bow') && !this.vrma.isPending('bow')) {
+          this.vrma.startClip('bow', 3.2, false);
         }
       }
     }
 
-    const hasOneshotVrma = Boolean(this.oneshotAction);
-    this.oneshotWeight = damp(this.oneshotWeight, hasOneshotVrma ? 1.0 : 0.0, 9.0, dt);
+    const hasOneshotVrma = Boolean(this.vrma.oneshotAction);
+    this.vrma.oneshotWeight = damp(this.vrma.oneshotWeight, hasOneshotVrma ? 1.0 : 0.0, 9.0, dt);
 
-    // Drive studio VRMA mocap idle seamlessly when standing idle (with smooth crossfade)
+    // Smoothly blend procedural idle micro-actions & interaction reactions into idle_loop.vrma
+    let microEnv = 0;
+    if (this.idleMicroName && this.idleMicroDuration > 0) {
+      const mp = clamp(this.idleMicroTime / this.idleMicroDuration, 0, 1);
+      microEnv = smoothstep(0.0, 0.22, mp) * (1.0 - smoothstep(0.78, 1.0, mp));
+    }
+    const reactDuck = clamp(
+      (anim.patIntensity || 0) * 0.30 + (anim.interactionPulse || 0) * 0.48 + (anim.speaking ? 0.14 : 0),
+      0,
+      0.68
+    );
+
     const useVrmaIdle =
-      this.mixer &&
-      this.idleAction &&
+      Boolean(this.vrma.mixer) &&
+      Boolean(this.vrma.idleAction) &&
       anim.mode === 'idle' &&
       !anim.performing &&
       !hasOneshotVrma &&
       (this.state.landSquash || 0) < 0.01;
-    this.vrmaWeight = damp(this.vrmaWeight, useVrmaIdle ? 1.0 : 0.0, 9.0, dt);
-    if (this.mixer) {
-      if (this.idleAction) {
-        this.idleAction.setEffectiveWeight(this.vrmaWeight);
+    const targetIdleWeight = useVrmaIdle
+      ? clamp(1.0 - Math.max(microEnv * 0.88, reactDuck), 0.10, 1.0)
+      : 0.0;
+    this.vrma.vrmaWeight = damp(this.vrma.vrmaWeight, targetIdleWeight, 7.5, dt);
+
+    if (this.vrma.mixer) {
+      if (this.vrma.idleAction) {
+        this.vrma.idleAction.setEffectiveWeight(this.vrma.vrmaWeight);
       }
-      this.mixer.update(dt);
+      this.vrma.mixer.update(dt);
     }
 
-    const totalVrma = clamp(this.vrmaWeight + this.oneshotWeight, 0.0, 1.0);
+    const totalVrma = clamp(this.vrma.vrmaWeight + this.vrma.oneshotWeight, 0.0, 1.0);
     const proc = 1.0 - totalVrma;
 
-    if (hips && proc > 0.02) {
-      if (hips.userData.baseX === undefined) hips.userData.baseX = hips.position.x;
-      if (hips.userData.baseY === undefined) hips.userData.baseY = hips.position.y;
-      hips.position.x = THREE.MathUtils.lerp(hips.position.x, hips.userData.baseX + anim.hipX, proc);
-      hips.position.y = THREE.MathUtils.lerp(hips.position.y, hips.userData.baseY + anim.hipY, proc);
-      hips.rotation.y = THREE.MathUtils.lerp(hips.rotation.y, anim.spineYaw * 0.42, proc);
-      hips.rotation.z = THREE.MathUtils.lerp(hips.rotation.z, anim.spineRoll * 0.42, proc);
-    }
-    if (spine && proc > 0.02) {
-      spine.rotation.x = THREE.MathUtils.lerp(spine.rotation.x, s.spineFwdX * (anim.spineFwd + breath * 0.015), proc);
-      spine.rotation.y = THREE.MathUtils.lerp(spine.rotation.y, anim.spineYaw * 0.58, proc);
-      spine.rotation.z = THREE.MathUtils.lerp(spine.rotation.z, anim.spineRoll * 0.58, proc);
-    }
-    if (chest && proc > 0.02) {
-      chest.rotation.x = THREE.MathUtils.lerp(chest.rotation.x, s.spineFwdX * (breath * 0.022), proc);
-      chest.rotation.z = THREE.MathUtils.lerp(chest.rotation.z, anim.spineRoll * 0.25, proc);
-    }
-    // Always layer live mouse head-tracking cleanly on top of both VRMA and procedural poses!
-    if (neck) {
-      neck.rotation.y = anim.headYaw * 0.42;
-      neck.rotation.x = s.spineFwdX * (anim.headPitch * 0.42);
-      neck.rotation.z = anim.headRoll * 0.35;
-    }
-    if (head) {
-      head.rotation.y = anim.headYaw * 0.52;
-      head.rotation.x = s.spineFwdX * (anim.headPitch * 0.52);
-      head.rotation.z = anim.headRoll * 0.35;
-    }
-
-    // Calibrated shoulders, 3-axis arms, wrists & legs blend smoothly out when studio VRMA idle is active
     if (proc > 0.02) {
+      // Restore non-driven humanoid bones (upperChest, fingers, toes, hips.z) to rest pose
+      this.vrma.restoreNonProceduralBones(vrm, proc);
+
+      if (hips) {
+        hips.position.x = MathUtils.lerp(hips.position.x, this.vrma._hipsRestPos.x + anim.hipX, proc);
+        hips.position.y = MathUtils.lerp(hips.position.y, this.vrma._hipsRestPos.y + anim.hipY, proc);
+        slerpBone(hips, 0, anim.spineYaw * 0.42, s.spineRollZ * anim.spineRoll * 0.42, proc);
+      }
+      if (spine) {
+        slerpBone(
+          spine,
+          s.spineFwdX * (anim.spineFwd + breath * 0.015),
+          anim.spineYaw * 0.58,
+          s.spineRollZ * anim.spineRoll * 0.58,
+          proc
+        );
+      }
+      if (chest) {
+        slerpBone(chest, s.spineFwdX * (breath * 0.022), 0, s.spineRollZ * anim.spineRoll * 0.25, proc);
+      }
+      if (neck) {
+        slerpBone(
+          neck,
+          s.spineFwdX * (anim.headPitch * 0.42),
+          anim.headYaw * 0.42,
+          s.spineRollZ * anim.headRoll * 0.35,
+          proc
+        );
+      }
+      if (head) {
+        slerpBone(
+          head,
+          s.spineFwdX * (anim.headPitch * 0.52),
+          anim.headYaw * 0.52,
+          s.spineRollZ * anim.headRoll * 0.35,
+          proc
+        );
+      }
       if (lShoulder) {
-        lShoulder.rotation.z = THREE.MathUtils.lerp(lShoulder.rotation.z, s.lShoulderUpZ * anim.lShoulderUp, proc);
+        slerpBone(lShoulder, 0, 0, s.lShoulderUpZ * anim.lShoulderUp, proc);
       }
       if (rShoulder) {
-        rShoulder.rotation.z = THREE.MathUtils.lerp(rShoulder.rotation.z, s.rShoulderUpZ * anim.rShoulderUp, proc);
+        slerpBone(rShoulder, 0, 0, s.rShoulderUpZ * anim.rShoulderUp, proc);
       }
       if (lUpperArm) {
-        lUpperArm.rotation.order = 'XYZ';
-        lUpperArm.rotation.z = THREE.MathUtils.lerp(lUpperArm.rotation.z, s.lArmDownZ * anim.lArmDown, proc);
-        lUpperArm.rotation.y = THREE.MathUtils.lerp(lUpperArm.rotation.y, s.lArmHorizY * anim.lArmHoriz, proc);
-        lUpperArm.rotation.x = THREE.MathUtils.lerp(lUpperArm.rotation.x, s.lArmFwdX * anim.lArmFwd, proc);
+        // Project forward arm swing cleanly onto sin/cos(armDown) so raising arms overhead
+        // (wave / stretch / jump / dance) NEVER flips backward behind the head!
+        const sinL = Math.sin(anim.lArmDown);
+        const cosL = Math.cos(anim.lArmDown);
+        const rxL = s.lArmFwdX * anim.lArmFwd * sinL;
+        const ryL = s.lArmHorizY * (anim.lArmHoriz + anim.lArmFwd * Math.max(0, cosL) * 0.55);
+        slerpBone(lUpperArm, rxL, ryL, s.lArmDownZ * anim.lArmDown, proc, 'XYZ');
       }
       if (rUpperArm) {
-        rUpperArm.rotation.order = 'XYZ';
-        rUpperArm.rotation.z = THREE.MathUtils.lerp(rUpperArm.rotation.z, s.rArmDownZ * anim.rArmDown, proc);
-        rUpperArm.rotation.y = THREE.MathUtils.lerp(rUpperArm.rotation.y, s.rArmHorizY * anim.rArmHoriz, proc);
-        rUpperArm.rotation.x = THREE.MathUtils.lerp(rUpperArm.rotation.x, s.rArmFwdX * anim.rArmFwd, proc);
+        const sinR = Math.sin(anim.rArmDown);
+        const cosR = Math.cos(anim.rArmDown);
+        const rxR = s.rArmFwdX * anim.rArmFwd * sinR;
+        const ryR = s.rArmHorizY * (anim.rArmHoriz + anim.rArmFwd * Math.max(0, cosR) * 0.55);
+        slerpBone(rUpperArm, rxR, ryR, s.rArmDownZ * anim.rArmDown, proc, 'XYZ');
       }
       if (lLowerArm) {
-        lLowerArm.rotation.y = THREE.MathUtils.lerp(lLowerArm.rotation.y, s.lElbowInY * anim.lElbowIn, proc);
-        lLowerArm.rotation.z = THREE.MathUtils.lerp(lLowerArm.rotation.z, -s.lArmDownZ * anim.lElbowUp, proc);
+        // Pure anatomical 1-DOF elbow hinge (prevents unnatural lateral Z-axis forearm bending)
+        slerpBone(lLowerArm, 0, s.lElbowInY * clamp(anim.lElbowIn, 0.04, 1.88), 0, proc);
       }
       if (rLowerArm) {
-        rLowerArm.rotation.y = THREE.MathUtils.lerp(rLowerArm.rotation.y, s.rElbowInY * anim.rElbowIn, proc);
-        rLowerArm.rotation.z = THREE.MathUtils.lerp(rLowerArm.rotation.z, -s.rArmDownZ * anim.rElbowUp, proc);
+        slerpBone(rLowerArm, 0, s.rElbowInY * clamp(anim.rElbowIn, 0.04, 1.88), 0, proc);
       }
       if (lHand) {
-        lHand.rotation.z = THREE.MathUtils.lerp(lHand.rotation.z, s.lArmDownZ * anim.lWristZ, proc);
-        lHand.rotation.y = THREE.MathUtils.lerp(lHand.rotation.y, s.lElbowInY * anim.lWristY, proc);
+        slerpBone(lHand, 0, s.lElbowInY * anim.lWristY, s.lArmDownZ * anim.lWristZ, proc);
       }
       if (rHand) {
-        rHand.rotation.z = THREE.MathUtils.lerp(rHand.rotation.z, s.rArmDownZ * anim.rWristZ, proc);
-        rHand.rotation.y = THREE.MathUtils.lerp(rHand.rotation.y, s.rElbowInY * anim.rWristY, proc);
+        slerpBone(rHand, 0, s.rElbowInY * anim.rWristY, s.rArmDownZ * anim.rWristZ, proc);
       }
       if (lUpperLeg) {
-        lUpperLeg.rotation.x = THREE.MathUtils.lerp(lUpperLeg.rotation.x, s.lThighFwdX * anim.lThighFwd, proc);
-        lUpperLeg.rotation.z = THREE.MathUtils.lerp(lUpperLeg.rotation.z, s.lThighOutZ * anim.lThighOut, proc);
+        slerpBone(lUpperLeg, s.lThighFwdX * anim.lThighFwd, 0, s.lThighOutZ * anim.lThighOut, proc);
       }
       if (rUpperLeg) {
-        rUpperLeg.rotation.x = THREE.MathUtils.lerp(rUpperLeg.rotation.x, s.rThighFwdX * anim.rThighFwd, proc);
-        rUpperLeg.rotation.z = THREE.MathUtils.lerp(rUpperLeg.rotation.z, s.rThighOutZ * anim.rThighOut, proc);
+        slerpBone(rUpperLeg, s.rThighFwdX * anim.rThighFwd, 0, s.rThighOutZ * anim.rThighOut, proc);
       }
       if (lLowerLeg) {
-        lLowerLeg.rotation.x = THREE.MathUtils.lerp(lLowerLeg.rotation.x, s.lKneeBackX * Math.max(0, anim.lKneeBack), proc);
+        slerpBone(lLowerLeg, s.lKneeBackX * Math.max(0, anim.lKneeBack), 0, 0, proc);
       }
       if (rLowerLeg) {
-        rLowerLeg.rotation.x = THREE.MathUtils.lerp(rLowerLeg.rotation.x, s.rKneeBackX * Math.max(0, anim.rKneeBack), proc);
+        slerpBone(rLowerLeg, s.rKneeBackX * Math.max(0, anim.rKneeBack), 0, 0, proc);
       }
       if (lFoot) {
-        lFoot.rotation.x = THREE.MathUtils.lerp(lFoot.rotation.x, s.lFootDownX * anim.lFootDown, proc);
+        slerpBone(lFoot, s.lFootDownX * anim.lFootDown, 0, 0, proc);
       }
       if (rFoot) {
-        rFoot.rotation.x = THREE.MathUtils.lerp(rFoot.rotation.x, s.rFootDownX * anim.rFootDown, proc);
+        slerpBone(rFoot, s.rFootDownX * anim.rFootDown, 0, 0, proc);
       }
     }
 
-    // Smooth facial expressions
+    // Dynamic anatomical finger curl — stays alive during idle_loop.vrma too (yields only to oneshot clips)
+    const fingerBlend = hasOneshotVrma ? proc : Math.max(proc, 0.48 * this.vrma.vrmaWeight);
+    if (fingerBlend > 0.02) {
+      this.fingerCurl = damp(this.fingerCurl, this._targetFingerCurl(anim), 11.0, dt);
+      this._curlFingersNaturally(vrm, this.fingerCurl, fingerBlend);
+    }
+
+    // Gentle additive quaternion mouse head-tracking + strict anatomical neck/head limiter
+    const lookWeight =
+      anim.mode === 'sleep'
+        ? 0.0
+        : anim.mode === 'study'
+          ? 0.24
+          : (hasOneshotVrma || anim.performing)
+            ? 0.30
+            : 1.0;
+    const addYaw = anim.lookX * 0.20 * lookWeight;
+    const addPitch = -anim.lookY * 0.12 * lookWeight;
+    if (Math.abs(addYaw) > 1e-4 || Math.abs(addPitch) > 1e-4) {
+      if (neck) {
+        _addEuler.set(s.spineFwdX * (addPitch * 0.40), addYaw * 0.40, 0, 'YXZ');
+        _addQuat.setFromEuler(_addEuler);
+        neck.quaternion.premultiply(_addQuat);
+        this._lastNeckAdd.copy(_addQuat);
+      }
+      if (head) {
+        _addEuler.set(s.spineFwdX * (addPitch * 0.55), addYaw * 0.55, 0, 'YXZ');
+        _addQuat.setFromEuler(_addEuler);
+        head.quaternion.premultiply(_addQuat);
+        this._lastHeadAdd.copy(_addQuat);
+      }
+    }
+
+    // Clamp final composed neck & head rotations to natural anime comfort angles
+    // (neck: yaw +-15 deg, pitch +-14 deg, roll +-10 deg; head: yaw +-18 deg, pitch +-17 deg, roll +-12 deg)
+    if (neck) {
+      clampBoneRotationYXZ(neck.quaternion, 0.26, 0.24, 0.24, 0.18);
+    }
+    if (head) {
+      clampBoneRotationYXZ(head.quaternion, 0.32, 0.28, 0.30, 0.22);
+    }
+
+    // Exact 3D 2-Bone Analytical IK for feeding (passes modelRoot for VRM 0.x/1.0 correctness)
+    let feedingIK = null;
+    if (anim.mode === 'eat' && !this.vrma.oneshotAction) {
+      feedingIK = applyFeedingIK(vrm, {
+        foodId: anim.foodId,
+        eatProgress: anim.eatProgress,
+        foodSpicy: anim.foodSpicy,
+        time: anim.time,
+        modelRoot: this.modelRoot,
+      });
+    }
+
+    // Smooth facial expressions + real-time speaking lip-sync + pat warmth
     const em = vrm.expressionManager;
     if (em) {
-      const oneshotHappy = ['wave', 'dance', 'jump', 'shy', 'bow'].includes(this.oneshotName);
-      const targets = {
-        happy: (oneshotHappy || anim.expression === 'happy' || anim.expression === 'pat' || (anim.mode === 'eat' && !this.state.foodSpicy)) ? 0.85 : 0.0,
-        angry: (this.oneshotName === 'rage' || anim.expression === 'angry' || anim.expression === 'rage' || (anim.mode === 'eat' && this.state.foodSpicy)) ? 0.90 : 0.0,
-        sad: anim.expression === 'sad' ? 0.85 : 0.0,
-        surprised: (this.oneshotName === 'surprised' || anim.expression === 'hit' || anim.mode === 'drag') ? 0.72 : 0.0,
-        relaxed: (anim.mode === 'sleep' || this.oneshotName === 'stretch') ? 0.85 : 0.12,
-        blink: anim.blink,
-        aa: anim.mouthOpen,
-      };
-      for (const [k, targetVal] of Object.entries(targets)) {
+      const oneshotName = this.vrma.oneshotName;
+      const oneshotHappy = ONESHOT_HAPPY_SET.has(oneshotName);
+      const lip = this._computeLipSync(anim);
+      const pat = anim.patIntensity || 0;
+      const zPulse = anim.interactionPulse || 0;
+      const zName = anim.interactionZone || '';
+      const zoneHappy =
+        zName === 'head_top' ? zPulse * 0.90
+        : zName === 'belly' ? zPulse * 0.80
+        : zName === 'cheek' ? zPulse * 0.32
+        : 0;
+      const zoneSurprised =
+        zName === 'cheek' ? zPulse * 0.58
+        : zName === 'belly' ? zPulse * 0.42
+        : 0;
+      const zoneRelaxed = zName === 'head_top' ? zPulse * 0.52 : 0;
+      const aaTarget = feedingIK
+        ? feedingIK.mouthOpen
+        : Math.max(anim.mouthOpen, lip.aa);
+      const exprTargets = [
+        ['happy', feedingIK
+          ? feedingIK.happy
+          : Math.min(1.0, Math.max(
+              zoneHappy,
+              (oneshotHappy || anim.expression === 'happy' || anim.expression === 'pat')
+                ? Math.max(0.75, 0.85 * Math.max(1.0, pat))
+                : pat * 0.72
+            ))],
+        ['angry', feedingIK
+          ? feedingIK.angry
+          : (oneshotName === 'rage' || anim.expression === 'angry' || anim.expression === 'rage') ? 0.90 : 0.0],
+        ['sad', anim.expression === 'sad' ? 0.85 : 0.0],
+        ['surprised', feedingIK
+          ? feedingIK.surprised
+          : Math.min(1.0, Math.max(
+              zoneSurprised,
+              (oneshotName === 'surprised' || anim.expression === 'hit' || anim.mode === 'drag') ? 0.72 : 0.0
+            ))],
+        ['relaxed', (anim.mode === 'sleep' || oneshotName === 'stretch')
+          ? 0.85
+          : Math.min(1.0, (anim.mode === 'study' ? 0.36 : 0.14) + pat * 0.45 + zoneRelaxed)],
+        ['blink', anim.blink],
+        ['aa', aaTarget],
+        ['ih', feedingIK ? 0 : lip.ih],
+        ['ou', feedingIK ? 0 : lip.ou],
+        ['ee', feedingIK ? 0 : lip.ee],
+      ];
+      for (let i = 0; i < exprTargets.length; i++) {
+        const k = exprTargets[i][0];
+        const targetVal = exprTargets[i][1];
         const cur = this._vrmExpressions[k] ?? 0;
-        const next = damp(cur, targetVal, k === 'blink' ? 28 : 10, dt);
+        const speed = k === 'blink' ? 28 : (k === 'aa' || k === 'ih' || k === 'ou' || k === 'ee') ? 22 : 10;
+        const next = damp(cur, targetVal, speed, dt);
         this._vrmExpressions[k] = next;
         try {
           em.setValue(k, next);
@@ -1044,9 +1599,20 @@ class DesklingStage3D {
       }
     }
 
+    // Inject live drag/walk wind, fall updraft, and gentle ambient breeze into hair & skirt SpringBones
+    this._updateSpringBoneForces(anim);
+
     vrm.update(dt);
     this._updateGroundingAndShadows(dt, vrm, anim);
-    this._updateHeldFood3D(vrm, anim);
+    this.foodProp.update(
+      this.state,
+      vrm,
+      null,
+      anim,
+      feedingIK ? feedingIK.foodWorldPos : null,
+      feedingIK ? feedingIK.biteStep : null
+    );
+    this.bookProp.update(dt, anim, vrm, null, this.modelRoot);
   }
 
   _updateGroundingAndShadows(dt, vrm, anim) {
@@ -1058,24 +1624,24 @@ class DesklingStage3D {
       anim.mode === 'fall' ||
       anim.mode === 'sit' ||
       anim.mode === 'sleep' ||
-      this.oneshotName === 'jump' ||
+      (anim.mode === 'study' && anim.perched) ||
+      this.vrma.oneshotName === 'jump' ||
       this.performName === 'jump';
 
-    // Measure current foot height WITHOUT snapping modelRoot.position.y back and forth!
     this.modelRoot.updateMatrixWorld(true);
 
-    const pL = new THREE.Vector3();
-    const pR = new THREE.Vector3();
     const hasFeet = Boolean(lf && rf);
     if (hasFeet) {
-      lf.getWorldPosition(pL);
-      rf.getWorldPosition(pR);
-      const currentLowestSole = Math.min(pL.y, pR.y) - this.soleOffset;
+      lf.getWorldPosition(_pL);
+      rf.getWorldPosition(_pR);
+      const currentLowestSole = Math.min(_pL.y, _pR.y) - this.soleOffset;
       const unpinnedLowestSole = currentLowestSole - this.groundOffset;
-      const rawTarget = airborne ? 0 : clamp(-unpinnedLowestSole, -0.18, 0.18);
-      // Deadzone prevents micro-oscillation when VRMA shifts weight between feet
+      const dynamicStep = anim.mode === 'walk' || anim.mode === 'rage' || anim.performName === 'dance';
+      const maxPull = dynamicStep ? 0.10 : 0.16;
+      const dampRate = dynamicStep ? 4.5 : 8.0;
+      const rawTarget = airborne ? 0 : clamp(-unpinnedLowestSole, -maxPull, maxPull);
       if (Math.abs(rawTarget - this.groundOffset) > 0.004 || airborne) {
-        this.groundOffset = damp(this.groundOffset, rawTarget, 8, dt);
+        this.groundOffset = damp(this.groundOffset, rawTarget, dampRate, dt);
       }
     } else {
       this.groundOffset = damp(this.groundOffset, 0, 8, dt);
@@ -1085,83 +1651,34 @@ class DesklingStage3D {
     this.modelRoot.updateMatrixWorld(true);
 
     if (hasFeet && anim.mode !== 'drag' && anim.mode !== 'fall') {
-      lf.getWorldPosition(pL);
-      rf.getWorldPosition(pR);
-      const lH = Math.max(0, pL.y - this.soleOffset);
-      const rH = Math.max(0, pR.y - this.soleOffset);
+      lf.getWorldPosition(_pL);
+      rf.getWorldPosition(_pR);
+      const lH = Math.max(0, _pL.y - this.soleOffset);
+      const rH = Math.max(0, _pR.y - this.soleOffset);
       const lAlpha = clamp(1.0 - lH / 0.22, 0, 1) * 0.72;
       const rAlpha = clamp(1.0 - rH / 0.22, 0, 1) * 0.72;
       this.lFootShadow.visible = lAlpha > 0.02;
       this.rFootShadow.visible = rAlpha > 0.02;
-      this.lFootShadow.position.set(pL.x, 0.006, pL.z + 0.02);
-      this.rFootShadow.position.set(pR.x, 0.006, pR.z + 0.02);
+      this.lFootShadow.position.set(_pL.x, 0.006, _pL.z + 0.02);
+      this.rFootShadow.position.set(_pR.x, 0.006, _pR.z + 0.02);
       this.lFootShadow.material.opacity = lAlpha;
       this.rFootShadow.material.opacity = rAlpha;
       const lS = 0.85 + (1 - clamp(lH / 0.22, 0, 1)) * 0.20;
       const rS = 0.85 + (1 - clamp(rH / 0.22, 0, 1)) * 0.20;
       this.lFootShadow.scale.set(lS, lS, 1);
       this.rFootShadow.scale.set(rS, rS, 1);
-      // Center main cast shadow between both feet
-      this.shadowMesh.position.set((pL.x + pR.x) * 0.5, 0.003, (pL.z + pR.z) * 0.5);
+      this.shadowMesh.position.set((_pL.x + _pR.x) * 0.5, 0.003, (_pL.z + _pR.z) * 0.5);
     } else {
       this.lFootShadow.visible = false;
       this.rFootShadow.visible = false;
     }
   }
 
-  _updateHeldFood3D(vrm, anim) {
-    const foodUrl = this.state.foodUrl || '';
-    if (anim.mode !== 'eat' || !foodUrl) {
-      this.foodSprite.visible = false;
-      return;
-    }
-    if (this.currentFoodUrl !== foodUrl) {
-      this.currentFoodUrl = foodUrl;
-      if (this.foodTexCache[foodUrl]) {
-        this.foodSprite.material.map = this.foodTexCache[foodUrl];
-        this.foodSprite.material.needsUpdate = true;
-      } else {
-        this.texLoader.load(foodUrl, (tex) => {
-          tex.colorSpace = THREE.SRGBColorSpace;
-          this.foodTexCache[foodUrl] = tex;
-          if (this.currentFoodUrl === foodUrl) {
-            this.foodSprite.material.map = tex;
-            this.foodSprite.material.needsUpdate = true;
-          }
-        });
-      }
-    }
-    if (!this.foodSprite.material.map) {
-      this.foodSprite.visible = false;
-      return;
-    }
-    const hum = vrm.humanoid;
-    const rHand = hum?.getNormalizedBoneNode('rightHand') || hum?.getRawBoneNode('rightHand');
-    const head = hum?.getNormalizedBoneNode('head') || hum?.getRawBoneNode('head');
-    const pos = new THREE.Vector3(0.06, 1.24, 0.24);
-    if (rHand) {
-      rHand.getWorldPosition(pos);
-      if (head) {
-        const hp = new THREE.Vector3();
-        head.getWorldPosition(hp);
-        // Place food neatly at mouth/chin height without covering the eyes
-        pos.lerp(hp.add(new THREE.Vector3(-0.07, -0.10, 0.14)), 0.45);
-      }
-      pos.z += 0.06;
-    }
-    const prog = clamp(this.state.eatProgress || 0, 0, 1);
-    const biteBob = Math.sin(this.elapsed * 7.5) * 0.015;
-    pos.y += biteBob;
-    const remain = clamp(1.0 - Math.max(0, prog - 0.12) * 0.88, 0.16, 1.0);
-    const sz = 0.17 * remain;
-    this.foodSprite.position.copy(pos);
-    this.foodSprite.scale.set(sz, sz, 1);
-    this.foodSprite.material.opacity = clamp((1.0 - prog) * 4.5, 0.0, 1.0);
-    this.foodSprite.visible = this.foodSprite.material.opacity > 0.02;
-  }
-
   _animate() {
-    requestAnimationFrame(() => this._animate());
+    this.rafId = 0;
+    if (this.paused) {
+      return;
+    }
     const now = performance.now();
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastNow) / 1000));
     this.lastNow = now;
@@ -1171,251 +1688,39 @@ class DesklingStage3D {
     const mode = st.mode || 'idle';
     const t = this.elapsed;
 
-    this.smooth.lookX = damp(this.smooth.lookX, clamp(st.lookX || 0, -1, 1), 8.5, dt);
-    this.smooth.lookY = damp(this.smooth.lookY, clamp(st.lookY || 0, -1, 1), 8.5, dt);
-    this.smooth.patIntensity = damp(this.smooth.patIntensity, st.patIntensity || 0, 9.0, dt);
+    if (mode !== this.lastMode) {
+      this.lastMode = mode;
+      this.modeElapsed = 0;
+    } else {
+      this.modeElapsed += dt;
+    }
 
-    // Cancel one-shot performance when switching into active physical states
+    this._applyCircadianLighting(false);
+
+    this.lookX = damp(this.lookX, clamp(st.lookX || 0, -1, 1), 8.5, dt);
+    this.lookY = damp(this.lookY, clamp(st.lookY || 0, -1, 1), 8.5, dt);
+    this.patIntensity = damp(this.patIntensity, st.patIntensity || 0, 9.0, dt);
+    this.interactionPulse = damp(this.interactionPulse, clamp(st.interactionPulse || 0, 0, 1), 11.0, dt);
+
+    // Velocity-integrated walk phase eliminates foot sliding on start/turn/stop
+    if (mode === 'walk') {
+      const petH = Math.max(80, Number(st.petHeight) || 216);
+      const pxPerWorldUnit = petH / 1.64;
+      const worldSpeed = Math.abs(st.vx || 0) / pxPerWorldUnit;
+      // 1 full gait cycle (2*PI) = 2 steps (~0.94 world units)
+      this.walkPhase += worldSpeed * 6.68 * dt;
+      this.walkAmp = damp(this.walkAmp, clamp(worldSpeed / 0.56, 0, 1.25), 11.0, dt);
+    } else {
+      this.walkAmp = damp(this.walkAmp, 0, 10.0, dt);
+    }
+
     if (this.performName && mode !== 'idle') {
       this.performName = '';
       this.performTime = 0;
       this.performDuration = 0;
     }
 
-    // 1. IDLE: relaxed natural anime contrapposto standing pose
-    let facingYaw = 0;
-    let bodyTiltZ = 0;
-    let hipX = 0.012 + Math.sin(t * 0.85) * 0.008;
-    let hipY = Math.sin(t * 2.0) * 0.008;
-    let rootY = 0;
-    let spineFwd = 0.025;
-    let spineYaw = Math.sin(t * 0.9) * 0.035;
-    let spineRoll = -0.02 + Math.sin(t * 1.1) * 0.018;
-    let headYaw = this.smooth.lookX * 0.28;
-    let headPitch = -this.smooth.lookY * 0.16 + Math.sin(t * 1.4) * 0.018;
-    let headRoll = 0.03 + Math.sin(t * 1.05 + 0.6) * 0.04;
-    let lShoulderUp = -0.06;
-    let rShoulderUp = -0.06;
-    let lArmDown = 1.34 + Math.sin(t * 2.0) * 0.018;
-    let rArmDown = 1.34 + Math.sin(t * 2.0) * 0.018;
-    let lArmFwd = 0.06 + Math.sin(t * 1.4) * 0.02;
-    let rArmFwd = 0.06 - Math.sin(t * 1.4) * 0.02;
-    let lArmHoriz = 0.08;
-    let rArmHoriz = 0.08;
-    let lElbowIn = 0.24;
-    let rElbowIn = 0.24;
-    let lElbowUp = 0;
-    let rElbowUp = 0;
-    let lWristZ = 0.08;
-    let rWristZ = 0.08;
-    let lWristY = 0;
-    let rWristY = 0;
-    let lThighFwd = 0.03;
-    let rThighFwd = -0.02;
-    let lThighOut = 0.035;
-    let rThighOut = 0.025;
-    let lKneeBack = 0.05;
-    let rKneeBack = 0.03;
-    let lFootDown = 0;
-    let rFootDown = 0;
-    let mouthOpen = 0;
-
-    if (mode === 'walk') {
-      // 2. WALK: smooth, natural anime stroll with real forward arm swing & hip transfer
-      const gait = t * 6.4;
-      const dir = st.direction >= 0 ? 1 : -1;
-      const ls = Math.sin(gait);
-      const lc = Math.cos(gait);
-      facingYaw = dir * 0.50;
-      hipX = lc * 0.018;
-      hipY = Math.abs(ls) * 0.026 - 0.014;
-      spineFwd = 0.06;
-      spineYaw = ls * 0.085;
-      spineRoll = lc * 0.032;
-
-      lThighFwd = ls * 0.38;
-      rThighFwd = -ls * 0.38;
-      lThighOut = 0.025;
-      rThighOut = 0.025;
-      lKneeBack = 0.08 + Math.max(0, lc) * 0.50;
-      rKneeBack = 0.08 + Math.max(0, -lc) * 0.50;
-      lFootDown = Math.max(0, -ls) * 0.18;
-      rFootDown = Math.max(0, ls) * 0.18;
-
-      lShoulderUp = -0.05;
-      rShoulderUp = -0.05;
-      lArmDown = 1.32;
-      rArmDown = 1.32;
-      lArmFwd = -ls * 0.42;
-      rArmFwd = ls * 0.42;
-      lArmHoriz = 0.06;
-      rArmHoriz = 0.06;
-      lElbowIn = 0.28 + Math.max(0, -ls) * 0.28;
-      rElbowIn = 0.28 + Math.max(0, ls) * 0.28;
-      lWristZ = 0.10;
-      rWristZ = 0.10;
-    } else if (mode === 'drag') {
-      // 3. DRAG (picked up by collar/head!):
-      // Arms hang softly close to body with gently bent elbows & drooping wrists (NOT A-pose!)
-      rootY = 0;
-      hipX = 0;
-      spineFwd = 0.05;
-      spineRoll = -this.hangAngle * 0.35;
-      lShoulderUp = 0.04;
-      rShoulderUp = 0.04;
-      lArmDown = 1.38 + Math.sin(t * 3.4) * 0.03;
-      rArmDown = 1.38 - Math.sin(t * 3.4) * 0.03;
-      lArmFwd = 0.28 + Math.sin(t * 3.8) * 0.05;
-      rArmFwd = 0.28 - Math.sin(t * 3.8) * 0.05;
-      lArmHoriz = 0.08;
-      rArmHoriz = 0.08;
-      lElbowIn = 0.72 + Math.sin(t * 3.4) * 0.06;
-      rElbowIn = 0.72 - Math.sin(t * 3.4) * 0.06;
-      lElbowUp = 0.0;
-      rElbowUp = 0.0;
-      lWristZ = 0.22;
-      rWristZ = 0.22;
-      // Legs hang softly down with relaxed knees & playful gentle dangle kick
-      lThighFwd = 0.12 + Math.sin(t * 3.8) * 0.12;
-      rThighFwd = 0.12 - Math.sin(t * 3.8) * 0.12;
-      lThighOut = 0.02;
-      rThighOut = 0.02;
-      lKneeBack = 0.34 + Math.max(0, Math.sin(t * 3.8 - 0.5)) * 0.22;
-      rKneeBack = 0.34 + Math.max(0, -Math.sin(t * 3.8 - 0.5)) * 0.22;
-      lFootDown = 0.34;
-      rFootDown = 0.34;
-      headRoll = -this.hangAngle * 0.35;
-    } else if (mode === 'fall') {
-      // 4. FALL: natural mid-air balance pose (not T-pose!)
-      bodyTiltZ = clamp((st.vx || 0) * 0.0002, -0.15, 0.15);
-      lShoulderUp = 0.10;
-      rShoulderUp = 0.10;
-      lArmDown = 0.88;
-      rArmDown = 0.88;
-      lArmFwd = 0.28;
-      rArmFwd = 0.28;
-      lArmHoriz = 0.18;
-      rArmHoriz = 0.18;
-      lElbowIn = 0.62;
-      rElbowIn = 0.62;
-      lElbowUp = 0.22;
-      rElbowUp = 0.22;
-      lThighFwd = 0.24;
-      rThighFwd = 0.12;
-      lKneeBack = 0.48;
-      rKneeBack = 0.32;
-      lFootDown = 0.30;
-      rFootDown = 0.30;
-    } else if (mode === 'sit') {
-      // 5. SIT: cute graceful 3/4 seated pose with hands resting softly in lap
-      facingYaw = 0.28;
-      hipX = 0;
-      hipY = -0.26;
-      spineFwd = 0.06;
-      lThighFwd = 1.10;
-      rThighFwd = 1.10;
-      lThighOut = 0.06;
-      rThighOut = 0.06;
-      lKneeBack = 1.18 + Math.sin(t * 2.2) * 0.08;
-      rKneeBack = 1.18 - Math.sin(t * 2.2) * 0.08;
-      lFootDown = 0.20;
-      rFootDown = 0.20;
-      lShoulderUp = -0.06;
-      rShoulderUp = -0.06;
-      lArmDown = 1.28;
-      rArmDown = 1.28;
-      lArmFwd = 0.40;
-      rArmFwd = 0.40;
-      lArmHoriz = 0.14;
-      rArmHoriz = 0.14;
-      lElbowIn = 0.56;
-      rElbowIn = 0.56;
-      lWristZ = 0.14;
-      rWristZ = 0.14;
-    } else if (mode === 'sleep') {
-      facingYaw = 0.22;
-      hipX = 0;
-      hipY = -0.25 + Math.sin(t * 1.1) * 0.01;
-      spineFwd = 0.10;
-      headPitch = 0.26 + Math.sin(t * 1.1) * 0.04;
-      headRoll = 0.14;
-      lThighFwd = 1.06;
-      rThighFwd = 1.06;
-      lThighOut = 0.05;
-      rThighOut = 0.05;
-      lKneeBack = 1.14;
-      rKneeBack = 1.14;
-      lShoulderUp = -0.07;
-      rShoulderUp = -0.07;
-      lArmDown = 1.28;
-      rArmDown = 1.28;
-      lArmFwd = 0.36;
-      rArmFwd = 0.36;
-      lArmHoriz = 0.14;
-      rArmHoriz = 0.14;
-      lElbowIn = 0.58;
-      rElbowIn = 0.58;
-    } else if (mode === 'eat') {
-      // 6. EAT / FEED: right hand brings 3D food neatly up to mouth + happy nibbling!
-      const nibble = Math.sin(t * 7.2);
-      rShoulderUp = 0.06;
-      rArmDown = 1.16;
-      rArmFwd = 0.78 + nibble * 0.05;
-      rArmHoriz = 0.48;
-      rElbowIn = 1.58 + nibble * 0.08;
-      rElbowUp = 0.42;
-      rWristY = 0.25;
-      lShoulderUp = -0.05;
-      lArmDown = 1.34;
-      lArmFwd = 0.22;
-      lElbowIn = 0.48;
-      mouthOpen = Math.max(0, Math.sin(t * 9.5)) * 0.58;
-      headPitch = 0.08 + Math.sin(t * 4.8) * 0.05;
-      headRoll = Math.sin(t * 2.8) * 0.06;
-    } else if (mode === 'rage') {
-      hipY = Math.abs(Math.sin(t * 11.0)) * 0.032;
-      spineFwd = 0.08;
-      headYaw = Math.sin(t * 13.0) * 0.14;
-      lShoulderUp = 0.08;
-      rShoulderUp = 0.08;
-      lArmDown = 1.08;
-      rArmDown = 1.08;
-      lArmFwd = 0.42 + Math.sin(t * 11.0) * 0.22;
-      rArmFwd = 0.42 - Math.sin(t * 11.0) * 0.22;
-      lArmHoriz = 0.18;
-      rArmHoriz = 0.18;
-      lElbowIn = 1.15;
-      rElbowIn = 1.15;
-      lElbowUp = 0.35;
-      rElbowUp = 0.35;
-    }
-
-    // Real knee-bend landing crouch (instead of flat rubber squash!)
-    const landSquash = clamp(st.landSquash || 0, 0, 0.2);
-    if (landSquash > 0.005 && mode === 'idle') {
-      const k = clamp(landSquash * 5.0, 0, 1);
-      hipY -= k * 0.12;
-      spineFwd += k * 0.14;
-      lThighFwd += k * 0.42;
-      rThighFwd += k * 0.42;
-      lKneeBack += k * 0.72;
-      rKneeBack += k * 0.72;
-      lArmDown -= k * 0.18;
-      rArmDown -= k * 0.18;
-      lArmFwd += k * 0.22;
-      rArmFwd += k * 0.22;
-    }
-
-    if (this.smooth.patIntensity > 0.05) {
-      const p = this.smooth.patIntensity;
-      headRoll += Math.sin(t * 5.0) * 0.13 * p;
-      headPitch += -0.07 * p;
-      hipY += Math.abs(Math.sin(t * 5.0)) * 0.015 * p;
-    }
-
-    // Active full-body 3D performance actions (triggered from right-click menu or auto!)
     let performing = false;
-    let performExpr = '';
     if (this.performName) {
       this.performTime += dt;
       if (this.performTime >= this.performDuration) {
@@ -1424,158 +1729,9 @@ class DesklingStage3D {
         this.performDuration = 0;
       } else {
         performing = true;
-        const p = this.performTime / this.performDuration;
-        const env = Math.sin(Math.min(1, p / 0.14) * Math.PI * 0.5) *
-                    Math.sin(Math.min(1, (1 - p) / 0.18) * Math.PI * 0.5);
-        const pt = this.performTime;
-
-        if (this.performName === 'wave') {
-          // Cute, natural anime greeting wave: elbow tucked softly, forearm waving near cheek!
-          const wv = Math.sin(pt * 11.5);
-          rShoulderUp = THREE.MathUtils.lerp(-0.06, 0.10, env);
-          rArmDown = THREE.MathUtils.lerp(1.34, 0.68, env);
-          rArmFwd = 0.22 * env;
-          rArmHoriz = 0.30 * env;
-          rElbowIn = 0.36 * env;
-          rElbowUp = (1.92 + wv * 0.26) * env;
-          rWristZ = (-0.16 - wv * 0.22) * env;
-          rWristY = 0.16 * env;
-          // Relaxed left arm & natural hip contrapposto
-          lShoulderUp = -0.07;
-          lArmDown = 1.34;
-          lArmFwd = 0.08;
-          lElbowIn = 0.32;
-          hipX = -0.022 * env;
-          spineRoll = -0.07 * env;
-          headRoll = (0.09 + Math.sin(pt * 4.2) * 0.06) * env;
-          lThighOut = 0.04;
-          rThighOut = 0.03;
-          lKneeBack = 0.06;
-          performExpr = 'happy';
-        } else if (this.performName === 'dance') {
-          // Joyful rhythmic anime idol bounce & arm groove!
-          const beat = pt * 8.5;
-          const bs = Math.sin(beat);
-          const bc = Math.cos(beat);
-          facingYaw = Math.sin(pt * 2.2) * 0.38 * env;
-          hipX = bs * 0.042 * env;
-          hipY = (Math.abs(bc) * 0.055 - 0.02) * env;
-          spineRoll = -bs * 0.10 * env;
-          spineYaw = bs * 0.14 * env;
-          lShoulderUp = (0.06 + bs * 0.08) * env;
-          rShoulderUp = (0.06 - bs * 0.08) * env;
-          lArmDown = THREE.MathUtils.lerp(1.34, 0.62 - bs * 0.32, env);
-          rArmDown = THREE.MathUtils.lerp(1.34, 0.62 + bs * 0.32, env);
-          lArmFwd = 0.32 * env;
-          rArmFwd = 0.32 * env;
-          lArmHoriz = 0.25 * env;
-          rArmHoriz = 0.25 * env;
-          lElbowIn = 0.65 * env;
-          rElbowIn = 0.65 * env;
-          lElbowUp = (1.15 + bs * 0.35) * env;
-          rElbowUp = (1.15 - bs * 0.35) * env;
-          lThighFwd = Math.max(0, bs) * 0.26 * env;
-          rThighFwd = Math.max(0, -bs) * 0.26 * env;
-          lKneeBack = (0.10 + Math.max(0, bs) * 0.45) * env;
-          rKneeBack = (0.10 + Math.max(0, -bs) * 0.45) * env;
-          headRoll = bs * 0.14 * env;
-          performExpr = 'happy';
-        } else if (this.performName === 'stretch') {
-          // Big refreshing overhead anime stretch with lifted shoulders & soft elbows!
-          lShoulderUp = 0.22 * env;
-          rShoulderUp = 0.22 * env;
-          lArmDown = THREE.MathUtils.lerp(1.34, -0.92, env);
-          rArmDown = THREE.MathUtils.lerp(1.34, -0.92, env);
-          lArmHoriz = 0.24 * env;
-          rArmHoriz = 0.24 * env;
-          lElbowIn = 0.32 * env;
-          rElbowIn = 0.32 * env;
-          lElbowUp = 0.36 * env;
-          rElbowUp = 0.36 * env;
-          spineFwd = -0.14 * env;
-          headPitch = -0.18 * env;
-          hipY = 0.03 * env;
-          mouthOpen = 0.45 * env;
-          performExpr = 'sleep';
-        } else if (this.performName === 'jump') {
-          // Energetic crouch -> high joyful jump -> soft landing!
-          if (p < 0.22) {
-            const c = p / 0.22;
-            hipY = -0.14 * c;
-            spineFwd = 0.16 * c;
-            lThighFwd = 0.45 * c;
-            rThighFwd = 0.45 * c;
-            lKneeBack = 0.78 * c;
-            rKneeBack = 0.78 * c;
-            lArmFwd = -0.35 * c;
-            rArmFwd = -0.35 * c;
-            lElbowIn = 0.45 * c;
-            rElbowIn = 0.45 * c;
-          } else if (p < 0.78) {
-            const jp = (p - 0.22) / 0.56;
-            const arc = Math.sin(jp * Math.PI);
-            rootY = arc * 0.34;
-            lShoulderUp = 0.18 * arc;
-            rShoulderUp = 0.18 * arc;
-            lArmDown = THREE.MathUtils.lerp(1.34, -0.45, arc);
-            rArmDown = THREE.MathUtils.lerp(1.34, -0.45, arc);
-            lElbowUp = 0.45 * arc;
-            rElbowUp = 0.45 * arc;
-            lKneeBack = 0.72 * arc;
-            rKneeBack = 0.72 * arc;
-            lFootDown = 0.48 * arc;
-            rFootDown = 0.48 * arc;
-            performExpr = 'happy';
-          } else {
-            const lp = 1 - (p - 0.78) / 0.22;
-            hipY = -0.10 * lp;
-            lThighFwd = 0.32 * lp;
-            rThighFwd = 0.32 * lp;
-            lKneeBack = 0.55 * lp;
-            rKneeBack = 0.55 * lp;
-          }
-        } else if (this.performName === 'shy') {
-          // Cute shy anime pose: hands folded neatly inward in front of chest/chin, gentle sway!
-          const sw = Math.sin(pt * 3.4);
-          lShoulderUp = 0.04 * env;
-          rShoulderUp = 0.04 * env;
-          lArmDown = THREE.MathUtils.lerp(1.34, 1.18, env);
-          rArmDown = THREE.MathUtils.lerp(1.34, 1.18, env);
-          lArmFwd = 0.72 * env;
-          rArmFwd = 0.72 * env;
-          lArmHoriz = 0.58 * env;
-          rArmHoriz = 0.58 * env;
-          lElbowIn = 1.65 * env;
-          rElbowIn = 1.65 * env;
-          lElbowUp = 0.22 * env;
-          rElbowUp = 0.22 * env;
-          lWristY = 0.30 * env;
-          rWristY = 0.30 * env;
-          hipX = sw * 0.02 * env;
-          headRoll = sw * 0.15 * env;
-          headPitch = 0.12 * env;
-          spineYaw = sw * 0.14 * env;
-          lThighOut = -0.04 * env;
-          rThighOut = -0.04 * env;
-          lKneeBack = 0.08 * env;
-          rKneeBack = 0.08 * env;
-          performExpr = 'happy';
-        } else if (this.performName === 'bow') {
-          // Polite anime 40-degree forward bow!
-          spineFwd = 0.65 * env;
-          headPitch = 0.24 * env;
-          lArmDown = 1.34;
-          rArmDown = 1.34;
-          lArmFwd = 0.20 * env;
-          rArmFwd = 0.20 * env;
-          lElbowIn = 0.28;
-          rElbowIn = 0.28;
-          performExpr = 'happy';
-        }
       }
     }
 
-    // Damped pendulum spring around the collar/head pivot (y = 1.38)
     const targetHang =
       mode === 'drag'
         ? clamp(-(st.vx || 0) * 0.00042, -0.36, 0.36)
@@ -1588,96 +1744,142 @@ class DesklingStage3D {
     this.hangVel += hangAccel * dt;
     this.hangAngle = clamp(this.hangAngle + this.hangVel * dt, -0.42, 0.42);
 
-    const sm = this.smooth;
-    sm.facingYaw = damp(sm.facingYaw, facingYaw, 9, dt);
-    sm.bodyTiltZ = damp(sm.bodyTiltZ, bodyTiltZ, 12, dt);
-    sm.hipX = damp(sm.hipX, hipX, 11, dt);
-    sm.hipY = damp(sm.hipY, hipY, 12, dt);
-    sm.rootY = damp(sm.rootY, rootY, 12, dt);
-    sm.spineFwd = damp(sm.spineFwd, spineFwd, 10, dt);
-    sm.spineYaw = damp(sm.spineYaw, spineYaw, 10, dt);
-    sm.spineRoll = damp(sm.spineRoll, spineRoll, 10, dt);
-    sm.headYaw = damp(sm.headYaw, headYaw, 12, dt);
-    sm.headPitch = damp(sm.headPitch, headPitch, 12, dt);
-    sm.headRoll = damp(sm.headRoll, headRoll, 12, dt);
-    sm.lShoulderUp = damp(sm.lShoulderUp, lShoulderUp, 11, dt);
-    sm.rShoulderUp = damp(sm.rShoulderUp, rShoulderUp, 11, dt);
-    sm.lArmDown = damp(sm.lArmDown, lArmDown, 11, dt);
-    sm.rArmDown = damp(sm.rArmDown, rArmDown, 11, dt);
-    sm.lArmFwd = damp(sm.lArmFwd, lArmFwd, 11, dt);
-    sm.rArmFwd = damp(sm.rArmFwd, rArmFwd, 11, dt);
-    sm.lArmHoriz = damp(sm.lArmHoriz, lArmHoriz, 11, dt);
-    sm.rArmHoriz = damp(sm.rArmHoriz, rArmHoriz, 11, dt);
-    sm.lElbowIn = damp(sm.lElbowIn, lElbowIn, 11, dt);
-    sm.rElbowIn = damp(sm.rElbowIn, rElbowIn, 11, dt);
-    sm.lElbowUp = damp(sm.lElbowUp, lElbowUp, 11, dt);
-    sm.rElbowUp = damp(sm.rElbowUp, rElbowUp, 11, dt);
-    sm.lWristZ = damp(sm.lWristZ, lWristZ, 12, dt);
-    sm.rWristZ = damp(sm.rWristZ, rWristZ, 12, dt);
-    sm.lWristY = damp(sm.lWristY, lWristY, 12, dt);
-    sm.rWristY = damp(sm.rWristY, rWristY, 12, dt);
-    sm.lThighFwd = damp(sm.lThighFwd, lThighFwd, 12, dt);
-    sm.rThighFwd = damp(sm.rThighFwd, rThighFwd, 12, dt);
-    sm.lThighOut = damp(sm.lThighOut, lThighOut, 12, dt);
-    sm.rThighOut = damp(sm.rThighOut, rThighOut, 12, dt);
-    sm.lKneeBack = damp(sm.lKneeBack, lKneeBack, 12, dt);
-    sm.rKneeBack = damp(sm.rKneeBack, rKneeBack, 12, dt);
-    sm.lFootDown = damp(sm.lFootDown, lFootDown, 12, dt);
-    sm.rFootDown = damp(sm.rFootDown, rFootDown, 12, dt);
+    // Procedural idle micro-action scheduler (runs alongside & smoothly blends with idle_loop.vrma)
+    if (mode !== 'idle' || performing || this.vrma.oneshotAction) {
+      this.idleMicroName = '';
+      this.idleMicroTime = 0;
+      this.idleMicroDuration = 0;
+    } else if (this.idleMicroName) {
+      this.idleMicroTime += dt;
+      if (this.idleMicroTime >= this.idleMicroDuration) {
+        this.idleMicroName = '';
+        this.idleMicroTime = 0;
+        this.idleMicroDuration = 0;
+        this.nextIdleMicro = 7.5 + Math.random() * 6.0;
+      }
+    } else {
+      this.nextIdleMicro -= dt;
+      if (this.nextIdleMicro <= 0 && IDLE_MICRO_NAMES.length > 0) {
+        this.idleMicroName = IDLE_MICRO_NAMES[Math.floor(Math.random() * IDLE_MICRO_NAMES.length)];
+        this.idleMicroTime = 0;
+        this.idleMicroDuration = 2.4 + Math.random() * 1.1;
+      }
+    }
 
-    const anim = {
-      time: t,
+    const landSquash = clamp(st.landSquash || 0, 0, 0.2);
+    const { pose: targetPose, performExpr } = evaluateFramePose({
       mode,
-      performing,
-      expression: performExpr || (this.smooth.patIntensity > 0.25 ? 'pat' : (st.expression || 'normal')),
-      blink: this._computeBlink(dt),
-      mouthOpen,
-      lookX: sm.lookX,
-      lookY: sm.lookY,
+      t,
+      modeElapsed: this.modeElapsed,
+      lookX: this.lookX,
+      lookY: this.lookY,
       vx: st.vx || 0,
-      vy: st.vy || 0,
-      facingYaw: sm.facingYaw,
-      bodyTiltZ: sm.bodyTiltZ,
+      direction: st.direction ?? 1,
+      walkPhase: this.walkPhase,
+      walkAmp: this.walkAmp,
+      perched: Boolean(st.perched),
       hangAngle: this.hangAngle,
-      hipX: sm.hipX,
-      hipY: sm.hipY,
-      rootY: sm.rootY,
-      spineFwd: sm.spineFwd,
-      spineYaw: sm.spineYaw,
-      spineRoll: sm.spineRoll,
-      headYaw: sm.headYaw,
-      headPitch: sm.headPitch,
-      headRoll: sm.headRoll,
-      lShoulderUp: sm.lShoulderUp,
-      rShoulderUp: sm.rShoulderUp,
-      lArmDown: sm.lArmDown,
-      rArmDown: sm.rArmDown,
-      lArmFwd: sm.lArmFwd,
-      rArmFwd: sm.rArmFwd,
-      lArmHoriz: sm.lArmHoriz,
-      rArmHoriz: sm.rArmHoriz,
-      lElbowIn: sm.lElbowIn,
-      rElbowIn: sm.rElbowIn,
-      lElbowUp: sm.lElbowUp,
-      rElbowUp: sm.rElbowUp,
-      lWristZ: sm.lWristZ,
-      rWristZ: sm.rWristZ,
-      lWristY: sm.lWristY,
-      rWristY: sm.rWristY,
-      lThighFwd: sm.lThighFwd,
-      rThighFwd: sm.rThighFwd,
-      lThighOut: sm.lThighOut,
-      rThighOut: sm.rThighOut,
-      lKneeBack: sm.lKneeBack,
-      rKneeBack: sm.rKneeBack,
-      lFootDown: sm.lFootDown,
-      rFootDown: sm.rFootDown,
-      scaleX: clamp(st.tapScaleX || 1, 0.85, 1.15),
-      scaleY: clamp(st.tapScaleY || 1, 0.85, 1.15),
-    };
+      landSquash,
+      patIntensity: this.patIntensity,
+      interactionZone: st.interactionZone || '',
+      interactionPulse: this.interactionPulse,
+      interactionSide: st.interactionSide ?? 1,
+      eatProgress: st.eatProgress || 0,
+      foodId: st.foodId || '',
+      foodSpicy: Boolean(st.foodSpicy),
+      speaking: Boolean(st.speaking),
+      speakSeed: st.speakSeed || 0,
+      performName: this.performName,
+      performTime: this.performTime,
+      performDuration: this.performDuration,
+      idleMicroName: this.idleMicroName,
+      idleMicroTime: this.idleMicroTime,
+      idleMicroDuration: this.idleMicroDuration,
+    });
+    const sm = this.poseSmoother.step(targetPose, dt);
 
-    // Dynamic soft contact shadow (fades away cleanly when lifted or falling!)
-    const targetShadow = (mode === 'drag' || mode === 'fall') ? 0.0 : (mode === 'sit' || mode === 'sleep' ? 0.24 : 0.34);
+    const anim = this._animFrame;
+    anim.time = t;
+    anim.mode = mode;
+    anim.perched = Boolean(st.perched);
+    anim.walkPhase = this.walkPhase;
+    anim.walkAmp = this.walkAmp;
+    anim.interactionZone = st.interactionZone || '';
+    anim.interactionPulse = this.interactionPulse;
+    anim.interactionSide = st.interactionSide ?? 1;
+    anim.performing = performing;
+    anim.performName = this.performName;
+    anim.performTime = this.performTime;
+    anim.performDuration = this.performDuration;
+    anim.speaking = Boolean(st.speaking);
+    anim.speakSeed = st.speakSeed || 0;
+    anim.voiceEnergy = clamp(st.voiceEnergy || 0, 0, 1);
+    anim.voiceAa = clamp(st.voiceAa || 0, 0, 1);
+    anim.voiceIh = clamp(st.voiceIh || 0, 0, 1);
+    anim.voiceOu = clamp(st.voiceOu || 0, 0, 1);
+    anim.voiceEe = clamp(st.voiceEe || 0, 0, 1);
+    const lipPreview = this._computeLipSync(anim);
+    anim.lipOpen = clamp(
+      Math.max(anim.voiceEnergy * 0.92, lipPreview.aa, lipPreview.ou * 0.85, lipPreview.ee * 0.65, lipPreview.ih * 0.55),
+      0,
+      1
+    );
+    anim.lipWidth = clamp(1.0 + (lipPreview.ee + lipPreview.ih) * 0.32 - lipPreview.ou * 0.26, 0.74, 1.26);
+    anim.patIntensity = this.patIntensity;
+    anim.landSquash = landSquash;
+    anim.foodId = st.foodId || '';
+    anim.eatProgress = st.eatProgress || 0;
+    anim.foodSpicy = Boolean(st.foodSpicy);
+    anim.expression = performExpr || (this.patIntensity > 0.25 ? 'pat' : (st.expression || 'normal'));
+    anim.blink = this._computeBlink(dt);
+    anim.mouthOpen = sm.mouthOpen;
+    anim.lookX = this.lookX;
+    anim.lookY = this.lookY;
+    anim.vx = st.vx || 0;
+    anim.vy = st.vy || 0;
+    anim.facingYaw = sm.facingYaw;
+    anim.bodyTiltZ = sm.bodyTiltZ;
+    anim.hangAngle = this.hangAngle;
+    anim.hipX = sm.hipX;
+    anim.hipY = sm.hipY;
+    anim.rootY = sm.rootY;
+    anim.spineFwd = sm.spineFwd;
+    anim.spineYaw = sm.spineYaw;
+    anim.spineRoll = sm.spineRoll;
+    anim.headYaw = sm.headYaw;
+    anim.headPitch = sm.headPitch;
+    anim.headRoll = sm.headRoll;
+    anim.lShoulderUp = sm.lShoulderUp;
+    anim.rShoulderUp = sm.rShoulderUp;
+    anim.lArmDown = sm.lArmDown;
+    anim.rArmDown = sm.rArmDown;
+    anim.lArmFwd = sm.lArmFwd;
+    anim.rArmFwd = sm.rArmFwd;
+    anim.lArmHoriz = sm.lArmHoriz;
+    anim.rArmHoriz = sm.rArmHoriz;
+    anim.lElbowIn = sm.lElbowIn;
+    anim.rElbowIn = sm.rElbowIn;
+    anim.lElbowUp = sm.lElbowUp;
+    anim.rElbowUp = sm.rElbowUp;
+    anim.lWristZ = sm.lWristZ;
+    anim.rWristZ = sm.rWristZ;
+    anim.lWristY = sm.lWristY;
+    anim.rWristY = sm.rWristY;
+    anim.lThighFwd = sm.lThighFwd;
+    anim.rThighFwd = sm.rThighFwd;
+    anim.lThighOut = sm.lThighOut;
+    anim.rThighOut = sm.rThighOut;
+    anim.lKneeBack = sm.lKneeBack;
+    anim.rKneeBack = sm.rKneeBack;
+    anim.lFootDown = sm.lFootDown;
+    anim.rFootDown = sm.rFootDown;
+    anim.scaleX = clamp(st.tapScaleX || 1, 0.85, 1.15);
+    anim.scaleY = clamp(st.tapScaleY || 1, 0.85, 1.15);
+
+    const targetShadow =
+      (mode === 'drag' || mode === 'fall')
+        ? 0.0
+        : (st.perched ? 0.14 : (mode === 'sit' || mode === 'sleep' ? 0.24 : 0.34));
     this.shadowOpacity = damp(this.shadowOpacity, targetShadow, 10, dt);
     this.shadowMesh.material.opacity = this.shadowOpacity;
     const shadowPulse = 1.0 + Math.sin(t * 2.0) * 0.03;
@@ -1686,47 +1888,74 @@ class DesklingStage3D {
     if (this.vrm) {
       this._updateVRM(dt, anim);
     } else if (this.glbRoot) {
-      this.lFootShadow.visible = false;
-      this.rFootShadow.visible = false;
-      if (this.mixer) this.mixer.update(dt);
-      this.hangPivot.rotation.z = anim.hangAngle;
-      this.modelRoot.rotation.y = anim.facingYaw + anim.lookX * 0.28;
-      this.modelRoot.rotation.x = -anim.lookY * 0.12 + (anim.mode === 'walk' ? 0.06 : 0);
-      this.modelRoot.position.y = -1.38 + anim.rootY + anim.hipY;
-      const b = 1.0 + Math.sin(t * 2.2) * 0.015;
-      this.modelRoot.scale.set(anim.scaleX, anim.scaleY * b, anim.scaleX);
+      this._updateGLB(dt, anim);
     } else if (this.anime25d) {
       this.lFootShadow.visible = false;
       this.rFootShadow.visible = false;
-      // Soften rigid pivot tilt so the 2.5D mesh's own S-curve spring physics leads!
       this.hangPivot.rotation.z = anim.hangAngle * 0.45;
       this.modelRoot.position.y = -1.38;
       this.anime25d.update(dt, anim);
+      this.foodProp.update(this.state, null, this.anime25d, anim);
+      this.bookProp.update(dt, anim, null, this.anime25d, this.modelRoot);
     }
 
     this.renderer.render(this.scene, this.camera);
+    this._stepFadeIn(dt);
+
+    // Adaptive power-saving frame scheduling: every rAF renders cleanly (zero blanking)
+    const isActive =
+      this._fadeActive ||
+      Boolean(this.performName) ||
+      Boolean(this.idleMicroName) ||
+      Boolean(this.vrma.oneshotAction) ||
+      Boolean(st.speaking) ||
+      (st.voiceEnergy || 0) > 0.01 ||
+      mode === 'study' ||
+      this.interactionPulse > 0.02 ||
+      (this.state.patIntensity || 0) > 0.05 ||
+      (this.state.landSquash || 0) > 0.01 ||
+      ACTIVE_MODES.has(mode);
+    const nextDelayMs = mode === 'sleep' && !this._fadeActive ? 66 : isActive ? 0 : 28;
+    this._scheduleNextFrame(nextDelayMs);
   }
 }
 
-const stage = new DesklingStage3D();
+let stage = null;
+try {
+  stage = new DesklingStage3D();
+} catch (err) {
+  console.error('DesklingStage3D init failed:', err);
+}
 
-window.deskling3d = {
-  loadVRM: (url) => stage.loadVRM(url),
-  loadGLB: (url) => stage.loadGLB(url),
-  loadAnime25D: (url) => stage.loadAnime25D(url),
-  setIdleVRMA: (url) => stage.setIdleVRMA(url),
-  setVRMALibrary: (map) => stage.setVRMALibrary(map),
-  playVRMA: (url, loop = false) => stage.playVRMA(url, loop),
-  triggerAction: (name, duration = 2.6) => stage.triggerAction(name, duration),
-  update: (patch) => stage.updateState(patch),
-  debug: () => ({
-    signs: stage.signs,
-    vrmaWeight: stage.vrmaWeight,
-    oneshotName: stage.oneshotName,
-    oneshotWeight: stage.oneshotWeight,
-    foodVisible: stage.foodSprite.visible,
-    mode: stage.state.mode,
-    performName: stage.performName,
-  }),
-  ready: true,
-};
+window.deskling3d = stage
+  ? {
+      loadVRM: (url) => stage.loadVRM(url),
+      loadGLB: (url) => stage.loadGLB(url),
+      loadAnime25D: (url, faceRig = null) => stage.loadAnime25D(url, faceRig),
+      setAnime25DFaceRig: (faceRig) => {
+        if (stage.anime25d) stage.anime25d.setFaceRig(faceRig);
+      },
+      setViewportPadding: (pad) => stage.setViewportPadding(pad),
+      setCircadianHour: (hour) => stage.setCircadianHour(hour),
+      setIdleVRMA: (url) => stage.setIdleVRMA(url),
+      setVRMALibrary: (map) => stage.setVRMALibrary(map),
+      reloadVRMALibrary: (idleUrl, map) => stage.reloadVRMALibrary(idleUrl, map),
+      playVRMA: (url, loop = false) => stage.playVRMA(url, loop),
+      triggerAction: (name, duration = 2.6) => stage.triggerAction(name, duration),
+      setPaused: (paused) => stage.setPaused(paused),
+      update: (patch) => stage.updateState(patch),
+      debug: () => ({
+        signs: stage.signs,
+        vrmaWeight: stage.vrma.vrmaWeight,
+        oneshotName: stage.vrma.oneshotName,
+        oneshotWeight: stage.vrma.oneshotWeight,
+        foodVisible: stage.foodProp.visible,
+        bookVisible: stage.bookProp.visible,
+        fadeAlpha: stage.fadeAlpha,
+        viewPad: stage.viewPad,
+        mode: stage.state.mode,
+        performName: stage.performName,
+      }),
+      ready: true,
+    }
+  : { ready: false };

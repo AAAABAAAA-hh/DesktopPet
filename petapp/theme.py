@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PyQt6.QtGui import QColor, QFont, QFontDatabase
+from functools import lru_cache
+
+from PyQt6.QtGui import QFont, QFontDatabase
 from PyQt6.QtWidgets import QApplication
 
 INK = "#1E2235"
@@ -19,6 +21,7 @@ FONT_STACK = ["Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI"
 EMOJI_STACK = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Segoe UI Symbol"]
 
 
+@lru_cache(maxsize=1)
 def pick_font_family() -> str:
     available = set(QFontDatabase.families())
     for family in FONT_STACK:
@@ -27,6 +30,7 @@ def pick_font_family() -> str:
     return QApplication.font().family()
 
 
+@lru_cache(maxsize=1)
 def pick_emoji_family() -> str:
     available = set(QFontDatabase.families())
     for family in EMOJI_STACK:
@@ -36,7 +40,8 @@ def pick_emoji_family() -> str:
 
 
 def font(size: float = 10.0, weight: QFont.Weight = QFont.Weight.Normal, italic: bool = False) -> QFont:
-    f = QFont(pick_font_family(), int(size))
+    f = QFont(pick_font_family())
+    f.setPointSizeF(max(1.0, float(size)))
     f.setWeight(weight)
     f.setItalic(italic)
     f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
@@ -50,13 +55,6 @@ def emoji_font(pixel_size: int) -> QFont:
     f.setPixelSize(max(8, int(pixel_size)))
     f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     return f
-
-
-def color(value: str, alpha: int | None = None) -> QColor:
-    c = QColor(value)
-    if alpha is not None:
-        c.setAlpha(alpha)
-    return c
 
 
 APP_QSS = f"""

@@ -1,0 +1,278 @@
+"""Character import and metadata edit dialogs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFont, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..theme import font
+
+
+@dataclass(frozen=True)
+class CharacterImportInfo:
+    """Metadata collected before an image, VRM, or GLB is turned into a character."""
+
+    name: str
+    subtitle: str = "自定义导入角色"
+    posture: str = "stand"
+    recreate_3d: bool = False
+    anime_style: str = "shinkai"
+    generation_mode: str = "2d"
+
+
+class CharacterImportDialog(QDialog):
+    """Ask for a name, a subtitle and a posture before importing."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        preview: QPixmap | str | Path | None = None,
+        *,
+        initial: CharacterImportInfo | None = None,
+        title: str = "导入新角色",
+        accept_text: str = "生成角色",
+        allow_keep_model: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        preview_pixmap: QPixmap | None = (
+            QPixmap(str(preview)) if isinstance(preview, (str, Path)) else preview
+        )
+        self.setWindowTitle(f"桌面宠物 · {title}")
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setMinimumWidth(490)
+        self.setStyleSheet("QLabel { background: transparent; }")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 22, 24, 20)
+        root.setSpacing(14)
+
+        header_card = QFrame()
+        header_card.setObjectName("importFormCard")
+        header = QHBoxLayout(header_card)
+        header.setContentsMargins(16, 14, 16, 14)
+        header.setSpacing(14)
+
+        self._preview = QLabel()
+        self._preview.setObjectName("importPreviewFrame")
+        self._preview.setFixedSize(92, 92)
+        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if preview_pixmap is not None and not preview_pixmap.isNull():
+            self._preview.setPixmap(
+                preview_pixmap.scaled(
+                    84,
+                    84,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            self._preview.setText("3D")
+            self._preview.setFont(font(18, QFont.Weight.Bold))
+        header.addWidget(self._preview, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        heading = QVBoxLayout()
+        heading.setSpacing(4)
+        title_label = QLabel(title)
+        title_label.setFont(font(16, QFont.Weight.Black))
+        title_label.setStyleSheet("color:#1E2235;")
+        subtitle = QLabel(
+            "本地 2D 立绘及 .vrm / .glb 均在本机离线处理；首次本地 AI 动漫化会下载开源 ONNX 权重，选择云端模式时才会上传原图至对应接口。"
+        )
+        subtitle.setObjectName("muted")
+        subtitle.setFont(font(9))
+        subtitle.setWordWrap(True)
+        heading.addWidget(title_label)
+        heading.addWidget(subtitle)
+        heading.addStretch(1)
+        header.addLayout(heading, 1)
+        root.addWidget(header_card)
+
+        form_card = QFrame()
+        form_card.setObjectName("importFormCard")
+        form_wrap = QVBoxLayout(form_card)
+        form_wrap.setContentsMargins(18, 16, 18, 16)
+        form_wrap.setSpacing(12)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(11)
+        form.setColumnStretch(1, 1)
+
+        name_label = QLabel("角色名称")
+        name_label.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._name_edit = QLineEdit()
+        self._name_edit.setMaxLength(24)
+        self._name_edit.setPlaceholderText("例如：小夏 / 星野 / 隔壁班的猫")
+        self._name_edit.setFont(font(10))
+        form.addWidget(name_label, 0, 0)
+        form.addWidget(self._name_edit, 0, 1)
+
+        subtitle_label = QLabel("头衔 / 人设")
+        subtitle_label.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._subtitle_edit = QLineEdit()
+        self._subtitle_edit.setMaxLength(60)
+        self._subtitle_edit.setPlaceholderText("例如：图书馆常驻 NPC / 元气二次元伙伴")
+        self._subtitle_edit.setFont(font(10))
+        form.addWidget(subtitle_label, 1, 0)
+        form.addWidget(self._subtitle_edit, 1, 1)
+
+        posture_label = QLabel("默认姿态")
+        posture_label.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._posture_combo = QComboBox()
+        self._posture_combo.setFont(font(9.5))
+        self._posture_combo.addItem("站姿漫游（会走动、坐下、互动）", "stand")
+        self._posture_combo.addItem("坐姿趴桌（固定在桌角陪伴）", "sit")
+        form.addWidget(posture_label, 2, 0)
+        form.addWidget(self._posture_combo, 2, 1)
+
+        style_label = QLabel("建模 / 生成模式")
+        style_label.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._recreate_combo = QComboBox()
+        self._recreate_combo.setFont(font(9.5))
+        if allow_keep_model:
+            self._recreate_combo.addItem("🔒 保持当前模型不变（仅修改名称 / 头衔 / 姿态）", ("keep", False))
+        self._recreate_combo.addItem("🎨 本地 AI 二次元幻化 + 2.5D 立体（默认推荐 · 离线可动/眨眼/腮红）", ("local_anime25d", True))
+        self._recreate_combo.addItem("✨ 免费云端单图转真 3D 模型（混元 3D · 生成 .glb 立体角色）", ("free_hunyuan3d", False))
+        self._recreate_combo.addItem("🌟 原图直转 2.5D 立体（保留原画风 · 可动/眨眼/腮红）", ("anime25d", False))
+        self._recreate_combo.addItem("🧊 Tripo3D 云端单图生成 3D 模型（.glb，需填 Key）", ("tripo3d", False))
+        self._recreate_combo.addItem("☁️ 云端 AI 3D 全身重绘 + 2.5D 立体（上传原图，需填生图 Key）", ("cloud_anime", False))
+        self._recreate_combo.addItem("🖼️ 仅保留静态 2D 立绘（本地去背景，不立体化）", ("2d", False))
+        self._recreate_combo.setCurrentIndex(0)
+        form.addWidget(style_label, 3, 0)
+        form.addWidget(self._recreate_combo, 3, 1)
+        form_wrap.addLayout(form)
+
+        tip = QLabel(
+            "💡 提示：上传照片默认自动进行「本地 AI 二次元幻化 + 2.5D 立体」（支持眨眼、腮红、手臂与全身动作）；想把单图变成 360° 真 3D 网格可选「免费云端单图转真 3D 模型（混元 3D）」，完整 54 骨骼动捕推荐直接导入 .vrm。"
+        )
+        tip.setObjectName("importTipBanner")
+        tip.setFont(font(8.8))
+        tip.setWordWrap(True)
+        form_wrap.addWidget(tip)
+        root.addWidget(form_card)
+
+        if initial is not None:
+            self._name_edit.setText(initial.name)
+            self._subtitle_edit.setText(initial.subtitle)
+            index = self._posture_combo.findData(initial.posture)
+            self._posture_combo.setCurrentIndex(max(0, index))
+        self._name_edit.setFocus()
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setAutoDefault(False)
+        cancel.setDefault(False)
+        cancel.clicked.connect(self.reject)
+        self._accept_button = QPushButton(accept_text)
+        self._accept_button.setObjectName("primary")
+        self._accept_button.setDefault(True)
+        self._accept_button.setAutoDefault(True)
+        self._accept_button.clicked.connect(self._submit)
+        self.save_btn = self._accept_button
+        buttons.addWidget(cancel)
+        buttons.addWidget(self._accept_button)
+        root.addLayout(buttons)
+
+        escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        escape.activated.connect(self.reject)
+        self._escape_shortcut = escape
+
+        self._name_edit.textChanged.connect(self._update_accept_state)
+        self._name_edit.returnPressed.connect(self._submit)
+        self._subtitle_edit.returnPressed.connect(self._submit)
+        self._posture_combo.activated.connect(lambda _index: self._update_accept_state())
+        self._update_accept_state()
+
+    def _update_accept_state(self) -> None:
+        self._accept_button.setEnabled(bool(self._name_edit.text().strip()))
+
+    def _submit(self) -> None:
+        if not self._name_edit.text().strip():
+            self._name_edit.setFocus()
+            return
+        self.accept()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802, ANN001
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+    def info(self) -> CharacterImportInfo:
+        style_data = self._recreate_combo.currentData()
+        gen_mode, recreate_3d = style_data if isinstance(style_data, tuple) else ("2d", False)
+        return CharacterImportInfo(
+            name=self._name_edit.text().strip(),
+            subtitle=self._subtitle_edit.text().strip() or "自定义导入角色",
+            posture=str(self._posture_combo.currentData() or "stand"),
+            recreate_3d=bool(recreate_3d),
+            anime_style="shinkai",
+            generation_mode=str(gen_mode),
+        )
+
+    @classmethod
+    def ask(
+        cls,
+        parent: QWidget | None,
+        preview: QPixmap | None = None,
+        *,
+        initial: CharacterImportInfo | None = None,
+        title: str = "导入新角色",
+        accept_text: str = "生成角色",
+    ) -> CharacterImportInfo | None:
+        dialog = cls(
+            parent,
+            preview,
+            initial=initial,
+            title=title,
+            accept_text=accept_text,
+        )
+        dialog.raise_()
+        dialog.activateWindow()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            info = dialog.info()
+            if info.name:
+                return info
+        return None
+
+
+class CharacterEditDialog(CharacterImportDialog):
+    """Edit an existing custom character's metadata or remodel mode."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        preview: QPixmap | str | Path | None = None,
+        *,
+        initial: CharacterImportInfo | None = None,
+        title: str = "编辑角色信息",
+        accept_text: str = "保存修改",
+    ) -> None:
+        super().__init__(
+            parent,
+            preview,
+            initial=initial,
+            title=title,
+            accept_text=accept_text,
+            allow_keep_model=True,
+        )
+
+
+ImportCharacterDialog = CharacterImportDialog
+EditCharacterDialog = CharacterEditDialog

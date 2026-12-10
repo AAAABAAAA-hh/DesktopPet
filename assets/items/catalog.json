@@ -114,7 +114,7 @@
       "hunger": 34,
       "energy": 8,
       "anger": -4,
-      "description": "宿舍硬通货，谁见了都走不动道。",
+      "description": "深夜硬通货，谁见了都走不动道。",
       "mount": "mouth",
       "fit": 1.15,
       "offset": [
@@ -144,7 +144,7 @@
       "hunger": 28,
       "energy": 4,
       "anger": 0,
-      "description": "凌晨一点的宿舍之魂。",
+      "description": "凌晨一点的桌面灵魂宵夜。",
       "mount": "mouth",
       "fit": 1.15,
       "offset": [

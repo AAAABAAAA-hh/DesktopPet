@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtGui import QColor, QImage
 from PyQt6.QtWidgets import QApplication
 
-from petapp import ai_recreate, packager
+from petapp import packager
 from petapp.web3d_view import character_has_3d
 
 

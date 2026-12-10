@@ -15,25 +15,74 @@ import traceback
 from pathlib import Path
 
 # Ensure embedded Three.js / VRM WebEngineView can load Qt6 DLLs under Anaconda
-# on Windows, bypasses system proxy for 127.0.0.1 assets, and enables RTX WebGL.
+# or PyInstaller frozen builds on Windows, bypasses system proxy for 127.0.0.1
+# assets, and supports both hardware GPU WebGL and SwiftShader fallback on older
+# integrated GPUs / VMs.
 os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 os.environ.setdefault(
     "QTWEBENGINE_CHROMIUM_FLAGS",
-    "--no-sandbox --no-proxy-server --enable-webgl --ignore-gpu-blocklist",
+    "--no-sandbox --no-proxy-server --enable-webgl --ignore-gpu-blocklist --enable-unsafe-swiftshader",
 )
+
+
+def _configure_frozen_webengine_env() -> None:
+    """Point QtWebEngine explicitly at bundled helper/resources inside a frozen exe.
+
+    Conda-based PyInstaller builds can place ``QtWebEngineProcess.exe`` under
+    ``_internal/PyQt6/Qt6/lib/qt6/`` while ``resources/`` and ``translations/``
+    live under ``_internal/PyQt6/Qt6/``.  Setting the official QtWebEngine env
+    variables guarantees another machine never looks for the build machine's
+    original Anaconda directory.
+    """
+
+    if not getattr(sys, "frozen", False):
+        return
+    meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    roots = [meipass / "PyQt6" / "Qt6", meipass]
+    if "QTWEBENGINEPROCESS_PATH" not in os.environ:
+        for base in roots:
+            for rel in (
+                Path("lib") / "qt6" / "QtWebEngineProcess.exe",
+                Path("bin") / "QtWebEngineProcess.exe",
+                Path("QtWebEngineProcess.exe"),
+            ):
+                candidate = base / rel
+                if candidate.is_file():
+                    os.environ["QTWEBENGINEPROCESS_PATH"] = str(candidate)
+                    break
+            if "QTWEBENGINEPROCESS_PATH" in os.environ:
+                break
+    if "QTWEBENGINE_RESOURCES_PATH" not in os.environ:
+        for base in roots:
+            candidate = base / "resources"
+            if (candidate / "icudtl.dat").is_file() or (candidate / "qtwebengine_resources.pak").is_file():
+                os.environ["QTWEBENGINE_RESOURCES_PATH"] = str(candidate)
+                break
+    if "QTWEBENGINE_LOCALES_PATH" not in os.environ:
+        for base in roots:
+            candidate = base / "translations" / "qtwebengine_locales"
+            if candidate.is_dir():
+                os.environ["QTWEBENGINE_LOCALES_PATH"] = str(candidate)
+                break
+
+
+_configure_frozen_webengine_env()
 
 PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+_WEBENGINE_IMPORT_ERROR: str = ""
 try:
-    from PyQt6.QtCore import QLockFile, Qt
+    from PyQt6.QtCore import QCoreApplication, QLockFile, Qt
     from PyQt6.QtGui import QGuiApplication, QIcon
     from PyQt6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     try:
         from PyQt6 import QtWebEngineWidgets as _QtWebEngineWidgets  # noqa: F401
-    except Exception:
-        pass
+    except Exception as _we_exc:
+        _WEBENGINE_IMPORT_ERROR = f"{_we_exc.__class__.__name__}: {_we_exc}"
 except ImportError as exc:  # pragma: no cover - friendly first-run error
     print("缺少 PyQt6，请先运行：python -m pip install -r requirements.txt", file=sys.stderr)
     print(f"详细错误：{exc}", file=sys.stderr)
@@ -126,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     configure_logging(args.debug)
     log.info("启动 %s %s", __app_name__, __version__)
+    if _WEBENGINE_IMPORT_ERROR:
+        log.warning("PyQt6-WebEngine 预加载失败，将退回 2D 渲染：%s", _WEBENGINE_IMPORT_ERROR)
 
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -150,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             QMessageBox.information(
                 None,
                 "桌面宠物已经在桌面上了",
-                "它已经在运行啦。\n\n看看屏幕右下角的系统托盘，或者桌面上有没有一个纸片人。",
+                "它已经在运行啦。\n\n看看屏幕右下角的系统托盘，或者桌面上有没有你的桌面宠物。",
             )
             return 0
 

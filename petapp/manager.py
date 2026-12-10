@@ -2,37 +2,56 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import random
-import shutil
+import time
 import weakref
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Protocol
 
 from PyQt6.QtCore import QObject, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QAction, QGuiApplication, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu
 
-from . import packager, win32
+from . import win32
 from .assets import CharacterAssets, CommonAssets, make_character_icon
 from .audio import SoundPlayer
+from .catalogs import load_animation_labels
 from .config import (
+    MAX_PETS_LIMIT,
+    SYSTEM_CHARACTER_SLUGS,
     Catalog,
     CharacterConfig,
     FoodItem,
     Settings,
-    SYSTEM_CHARACTER_SLUGS,
     is_system_character,
-    load_character,
 )
 from .effects import MouseThief, RageOverlay, StickyNote
-from .paths import CHARACTERS_DIR, ICON_FILE, SOUNDS_DIR
+from .paths import (
+    BUNDLED_ANIMATIONS_DIR,
+    CHARACTERS_DIR,
+    ICON_FILE,
+    SOUNDS_DIR,
+    TTS_CACHE_DIR,
+    USER_ANIMATIONS_DIR,
+)
+from .repository import CharacterRepository, posture_to_bust
+from .social import SocialCoordinator
 from .ui import AboutDialog, SettingsDialog
 from .watchers import ActivityWatcher
 from .window import MAX_SCALE, MIN_SCALE, PetWindow
 
 log = logging.getLogger(__name__)
+
+
+class TrayProtocol(Protocol):
+    """Minimal interface exposed by :class:`TrayController` to :class:`PetManager`."""
+
+    def hide(self) -> None: ...
+
+    def refresh_tooltip(self) -> None: ...
+
+    def refresh_icon(self) -> None: ...
 
 
 class PetManager(QObject):
@@ -55,16 +74,24 @@ class PetManager(QObject):
         self.settings = settings
         self.settings_path = Path(settings_path)
         self.characters_dir = Path(characters_dir)
+        self.repository = CharacterRepository(self.characters_dir)
         self.items_dir = Path(items_dir) if items_dir else None
         self.common = CommonAssets(catalog, ICON_FILE)
-        self.audio = SoundPlayer(SOUNDS_DIR, settings.sound_enabled)
+        self.audio = SoundPlayer(
+            SOUNDS_DIR,
+            settings.sound_enabled,
+            tts_cache_dir=TTS_CACHE_DIR,
+            tts_enabled=settings.tts_enabled,
+            tts_rate=settings.tts_rate,
+            tts_voice=settings.tts_voice,
+        )
 
         self._windows: list[PetWindow] = []
         self._active: PetWindow | None = None
         self._asset_cache: dict[str, CharacterAssets] = {}
         self._icon_cache: dict[str, QIcon] = {}
         self._settings_dialog: SettingsDialog | None = None
-        self._tray: AnyTray | None = None
+        self._tray: TrayProtocol | None = None
         self._notes: list[StickyNote] = []
         self._overlays: list[RageOverlay] = []
         self._effect_timers: list[QTimer] = []
@@ -75,8 +102,11 @@ class PetManager(QObject):
         self._mouse_thief = MouseThief(parent=self)
         self._watcher = ActivityWatcher(parent=self)
         self._watcher.activity_started.connect(self._on_activity)
-        if settings.auto_watch:
-            self._watcher.start()
+        self._social = SocialCoordinator(rng=self._rng)
+        self._social_timer = QTimer(self)
+        self._social_timer.setInterval(1600)
+        self._social_timer.timeout.connect(self._tick_social)
+        self._sync_watcher()
 
     # ------------------------------------------------------------------
     # public-ish properties
@@ -109,10 +139,32 @@ class PetManager(QObject):
             self._icon_cache[config.slug] = make_character_icon(config, 96)
         return self._icon_cache[config.slug]
 
+    def _sync_watcher(self) -> None:
+        """Pause background foreground-window polling and social timer when not needed."""
+
+        if self._closed or not self.settings.auto_watch or not self.is_any_visible:
+            self._watcher.stop()
+        else:
+            self._watcher.start()
+        visible_count = sum(1 for w in self._windows if w.isVisible())
+        if self._closed or not self.settings.social_enabled or visible_count < 2:
+            self._social_timer.stop()
+        elif not self._social_timer.isActive():
+            self._social_timer.start()
+
+    def _tick_social(self) -> None:
+        if self._closed or not self.settings.social_enabled:
+            return
+        pair = self._social.find_encounter_pair(self._windows)
+        if pair is None:
+            return
+        initiator, partner = pair
+        self._social.trigger_encounter(initiator, partner, self._schedule)
+
     # ------------------------------------------------------------------
     # startup / quit
     # ------------------------------------------------------------------
-    def attach_tray(self, tray) -> None:
+    def attach_tray(self, tray: TrayProtocol) -> None:
         self._tray = tray
         self._update_tray()
 
@@ -135,6 +187,7 @@ class PetManager(QObject):
             return
         self._closed = True
         self._watcher.stop()
+        self._social_timer.stop()
         self._mouse_thief.stop()
         self._clear_mischief()
         if self._settings_dialog is not None:
@@ -154,7 +207,7 @@ class PetManager(QObject):
                 self._tray.hide()
             except Exception:
                 pass
-        self.audio.stop()
+        self.audio.shutdown()
         self.save_settings()
 
     def save_settings(self) -> None:
@@ -184,6 +237,7 @@ class PetManager(QObject):
         position: QPoint | None = None,
         drop_in: bool = True,
         hint: bool = False,
+        keep_y: bool = False,
     ) -> PetWindow | None:
         if self._closed:
             return None
@@ -196,7 +250,7 @@ class PetManager(QObject):
             active = self.active_window
             if active:
                 active.say(
-                    f"宿舍住不下啦！最多 {self.settings.max_pets} 个纸片人。",
+                    f"桌面住不下啦！最多同时在线 {self.settings.max_pets} 只桌宠。",
                     priority=1,
                 )
             return None
@@ -217,6 +271,7 @@ class PetManager(QObject):
             hint=hint,
             drop_in=drop_in,
             scale=self.effective_scale(character),
+            keep_y=keep_y,
         )
         self._connect_window(window)
         self._windows.append(window)
@@ -227,6 +282,7 @@ class PetManager(QObject):
         if first_ever:
             self.settings.first_run = False
             self.save_settings()
+        self._sync_watcher()
         self._update_tray()
         return window
 
@@ -269,6 +325,7 @@ class PetManager(QObject):
             window.deleteLater()
         if self._active is window:
             self._active = self._windows[0] if self._windows else None
+        self._sync_watcher()
         self._update_tray()
 
     def _dismiss_window(self, window: PetWindow) -> None:
@@ -278,6 +335,7 @@ class PetManager(QObject):
         if self._active is window:
             self._active = self._windows[0] if self._windows else None
         window.dispose()
+        self._sync_watcher()
         self._update_tray()
 
     def open_characters_folder(self) -> None:
@@ -294,6 +352,7 @@ class PetManager(QObject):
             if not existing.isVisible():
                 existing.show()
             self.activate(existing)
+            self._sync_watcher()
             existing.say("我在这儿，别把我切来切去的。", priority=1)
             return
         active = self.active_window
@@ -312,18 +371,7 @@ class PetManager(QObject):
 
     @staticmethod
     def _posture_to_bust(posture: Any) -> bool | None:
-        """Convert the settings dialog's posture choice into ``bust_mode``."""
-
-        if posture is None:
-            return None
-        if isinstance(posture, bool):
-            return posture
-        key = str(posture).strip().lower()
-        if key in {"sit", "sitting", "desk", "sit_desk", "坐姿", "坐姿趴桌", "趴桌"}:
-            return True
-        if key in {"stand", "standing", "站姿", "站立"}:
-            return False
-        return None
+        return posture_to_bust(posture)
 
     def is_system_character(self, slug: str | CharacterConfig) -> bool:
         character = slug if isinstance(slug, CharacterConfig) else self.by_slug.get(str(slug))
@@ -350,50 +398,28 @@ class PetManager(QObject):
         generation_mode: str = "",
         progress_cb: Callable[[str], None] | None = None,
     ) -> tuple[bool, str, CharacterConfig | None]:
-        """Create a new character from one uploaded image and use it now.
-
-        ``name`` / ``subtitle`` / ``posture`` come from the import dialog;
-        ``title`` is accepted as a friendly alias for ``subtitle``.
-        When ``name`` is omitted (legacy callers and the CLI), the packager
-        falls back to the image filename, but the settings UI always asks the
-        user first so a custom character is never named ``IMG_2048`` by
-        accident.
-        """
+        """Create a new character from one uploaded image and use it now."""
 
         if self._closed:
             return False, "程序正在退出。", None
-        if subtitle is None and title is not None:
-            subtitle = title
-        clean_name = None if name is None else str(name).strip()
-        if name is not None and not clean_name:
-            return False, "请先给这位同学起一个名字。", None
-        clean_subtitle = None if subtitle is None else str(subtitle).strip()
-        if subtitle is not None and not clean_subtitle:
-            clean_subtitle = "自定义导入角色"
-        bust_mode = self._posture_to_bust(posture)
         try:
-            character = packager.package_character(
-                Path(path),
-                self.characters_dir,
-                existing_slugs=set(self.by_slug),
-                existing_names={c.name for c in self.characters},
-                order=max((c.order for c in self.characters), default=0.0),
-                name=clean_name,
-                subtitle=clean_subtitle or "自定义导入角色",
-                bust_mode=bust_mode,
-                posture="sit" if bust_mode else ("stand" if bust_mode is False else None),
+            character = self.repository.import_character(
+                path,
+                existing_characters=self.characters,
+                settings=self.settings,
+                name=name,
+                subtitle=subtitle,
+                posture=posture,
+                title=title,
                 big_head=big_head,
                 head_scale=head_scale,
                 recreate_3d=recreate_3d,
                 anime_style=anime_style,
                 generation_mode=generation_mode,
-                tripo_api_key=self.settings.tripo_api_key,
-                hf_token=self.settings.hf_token,
-                image_api_key=self.settings.image_api_key,
-                image_api_base=self.settings.image_api_base,
-                image_api_model=self.settings.image_api_model,
                 progress_cb=progress_cb,
             )
+        except ValueError as exc:
+            return False, str(exc), None
         except Exception as exc:
             log.warning("导入角色失败：%s", exc)
             return False, f"导入失败：{exc}", None
@@ -431,69 +457,23 @@ class PetManager(QObject):
         posture: Any = None,
         title: str | None = None,
     ) -> tuple[bool, str]:
-        """Edit a custom character's name / subtitle / posture in place.
-
-        System classmates are intentionally locked, matching the delete lock.
-        The folder name (slug) stays stable so tray/settings references and
-        the on-disk folder do not churn when the display name changes.
-        """
+        """Edit a custom character's name / subtitle / posture in place."""
 
         character = self.by_slug.get(slug)
         if character is None:
             return False, "找不到这个角色。"
-        if subtitle is None and title is not None:
-            subtitle = title
-        if character.is_system:
-            return False, f"「{character.name}」是系统初始角色，信息已锁定。"
-
-        config_file = character.folder / "config.json"
         try:
-            raw = json.loads(config_file.read_text(encoding="utf-8-sig"))
-        except Exception as exc:
-            log.warning("读取角色配置失败：%s", exc)
-            return False, f"读取角色配置失败：{exc}"
-        if not isinstance(raw, dict):
-            return False, "角色配置格式不正确。"
-
-        if name is not None:
-            clean_name = str(name).strip()[:24]
-            if not clean_name:
-                return False, "角色名称不能为空。"
-            duplicate = any(
-                other.slug != slug and other.name == clean_name
-                for other in self.characters
+            updated = self.repository.update_character(
+                character,
+                all_characters=self.characters,
+                name=name,
+                subtitle=subtitle,
+                posture=posture,
+                title=title,
             )
-            if duplicate:
-                return False, f"已经有一位叫「{clean_name}」的同学了。"
-            raw["name"] = clean_name
-        if subtitle is not None:
-            raw["subtitle"] = str(subtitle).strip()[:60] or "自定义导入角色"
-        if posture is not None:
-            bust_mode = self._posture_to_bust(posture)
-            if bust_mode is None:
-                return False, "未知的姿态类型。"
-            raw["bust_mode"] = bust_mode
-            raw["posture"] = "sit" if bust_mode else "stand"
-
-        tmp = config_file.with_suffix(".json.tmp")
-        try:
-            original = config_file.read_text(encoding="utf-8")
-        except OSError:
-            original = ""
-        try:
-            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(config_file)
-            updated = load_character(character.folder)
+        except ValueError as exc:
+            return False, str(exc)
         except Exception as exc:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if original:
-                try:
-                    config_file.write_text(original, encoding="utf-8")
-                except OSError:
-                    log.debug("回滚角色配置失败", exc_info=True)
             log.warning("保存角色信息失败：%s", exc)
             return False, f"保存角色信息失败：{exc}"
 
@@ -507,9 +487,10 @@ class PetManager(QObject):
         if window is not None:
             visible = window.isVisible()
             position = QPoint(window.x(), window.y())
+            was_perched = bool(window._perch_hwnd)
             self._dismiss_window(window)
             if visible and not self._closed:
-                self.spawn(updated, position=position, drop_in=False)
+                self.spawn(updated, position=position, drop_in=False, keep_y=was_perched)
         self.save_settings()
         self._update_tray()
         return True, f"已更新「{updated.name}」的角色信息。"
@@ -521,128 +502,17 @@ class PetManager(QObject):
         generation_mode: str,
         progress_cb: Callable[[str], None] | None = None,
     ) -> CharacterConfig:
-        """Rebuild or switch the modeling mode of an existing custom character on disk.
-
-        Safe to run on a worker thread; follow up with :meth:`reload_character`
-        on the UI thread.
-        """
-        from . import cloud_ai
+        """Rebuild or switch the modeling mode of an existing custom character on disk."""
 
         character = self.by_slug.get(slug)
         if character is None:
             raise ValueError("找不到这个角色。")
-        if character.is_system:
-            raise ValueError(f"「{character.name}」是系统初始角色，无法修改建模方式。")
-
-        folder = character.folder
-        config_file = folder / "config.json"
-        raw = json.loads(config_file.read_text(encoding="utf-8-sig"))
-        source_img = next(
-            (folder / name for name in ("body_full.png", "body.png", "avatar.png") if (folder / name).is_file()),
-            None,
+        return self.repository.remodel_character(
+            character,
+            generation_mode=generation_mode,
+            settings=self.settings,
+            progress_cb=progress_cb,
         )
-
-        mode = str(generation_mode or "").strip()
-        if mode == "2d":
-            (folder / "model.glb").unlink(missing_ok=True)
-            (folder / "anime25d.json").unlink(missing_ok=True)
-            raw["render_mode"] = "2d"
-        elif mode == "local_anime25d":
-            if source_img is None:
-                raise ValueError("该角色缺少可用于二次元重绘的原图。")
-            from . import ai_recreate
-
-            img = packager.load_photo(source_img)
-            cutout, _sticker, _method = packager._prepare_subject(img, True)
-            cutout = ai_recreate.stylize_anime(cutout, style="shinkai")
-            canvas, _content = packager._place_on_canvas(cutout)
-            geometry = packager._measure_layers(canvas)
-            head_layer, body_layer = packager._slice_layers(canvas, geometry)
-            head_bbox = packager._alpha_bbox(head_layer)
-            avatar = packager._avatar_image(canvas, head_bbox)
-            canvas.save(str(folder / "body_full.png"), "PNG")
-            head_layer.save(str(folder / "head.png"), "PNG")
-            body_layer.save(str(folder / "body.png"), "PNG")
-            avatar.save(str(folder / "avatar.png"), "PNG")
-            (folder / "model.glb").unlink(missing_ok=True)
-            (folder / "anime25d.json").write_text(
-                json.dumps({"mode": "anime25d", "style": "shinkai"}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            raw["render_mode"] = "2d"
-        elif mode == "free_hunyuan3d":
-            if source_img is None:
-                raise ValueError("该角色缺少可用于建模的原图。")
-            tmp_glb = folder / "._remodel_hunyuan.glb"
-            try:
-                cloud_ai.generate_free_hunyuan3d_glb(
-                    source_img,
-                    tmp_glb,
-                    hf_token=self.settings.hf_token,
-                    progress_cb=progress_cb,
-                )
-                tmp_glb.replace(folder / "model.glb")
-            finally:
-                tmp_glb.unlink(missing_ok=True)
-            raw["render_mode"] = "glb3d"
-        elif mode == "tripo3d":
-            if source_img is None:
-                raise ValueError("该角色缺少可用于建模的原图。")
-            tmp_glb = folder / "._remodel_tripo.glb"
-            try:
-                cloud_ai.generate_tripo3d_glb(
-                    source_img,
-                    tmp_glb,
-                    api_key=self.settings.tripo_api_key,
-                    progress_cb=progress_cb,
-                )
-                tmp_glb.replace(folder / "model.glb")
-            finally:
-                tmp_glb.unlink(missing_ok=True)
-            raw["render_mode"] = "glb3d"
-        elif mode == "cloud_anime":
-            if source_img is None:
-                raise ValueError("该角色缺少可用于重绘的原图。")
-            tmp_png = folder / "._remodel_redraw.png"
-            try:
-                cloud_ai.generate_cloud_anime_redraw(
-                    source_img,
-                    tmp_png,
-                    api_key=self.settings.image_api_key,
-                    api_base=self.settings.image_api_base,
-                    model=self.settings.image_api_model,
-                    prompt_hint=character.subtitle,
-                    progress_cb=progress_cb,
-                )
-                img = packager.load_photo(tmp_png)
-                cutout, _sticker, _method = packager._prepare_subject(img, True)
-                canvas, _content = packager._place_on_canvas(cutout)
-                geometry = packager._measure_layers(canvas)
-                head_layer, body_layer = packager._slice_layers(canvas, geometry)
-                head_bbox = packager._alpha_bbox(head_layer)
-                avatar = packager._avatar_image(canvas, head_bbox)
-                canvas.save(str(folder / "body_full.png"), "PNG")
-                head_layer.save(str(folder / "head.png"), "PNG")
-                body_layer.save(str(folder / "body.png"), "PNG")
-                avatar.save(str(folder / "avatar.png"), "PNG")
-            finally:
-                tmp_png.unlink(missing_ok=True)
-            (folder / "model.glb").unlink(missing_ok=True)
-            (folder / "anime25d.json").write_text(
-                json.dumps({"mode": "anime25d", "style": "3d_anime"}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            raw["render_mode"] = "2d"
-            raw["bust_mode"] = False
-            raw["posture"] = "stand"
-        else:
-            raise ValueError(f"不支持的建模方式：{mode}")
-
-        config_file.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        return load_character(folder)
 
     def reload_character(self, updated: CharacterConfig) -> tuple[bool, str]:
         """Refresh caches and respawn the live window after remodeling a character."""
@@ -657,19 +527,15 @@ class PetManager(QObject):
         if window is not None:
             visible = window.isVisible()
             position = QPoint(window.x(), window.y())
+            was_perched = bool(window._perch_hwnd)
             self._dismiss_window(window)
             if visible and not self._closed:
-                self.spawn(updated, position=position, drop_in=False)
+                self.spawn(updated, position=position, drop_in=False, keep_y=was_perched)
         self._update_tray()
         return True, f"已重新生成「{updated.name}」的模型并立即生效。"
 
     def delete_character(self, slug: str | CharacterConfig) -> tuple[bool, str]:
-        """Remove a custom character folder and every reference to it.
-
-        The four bundled classmates are locked.  Everything else is cleaned
-        up in one action: open window, asset/icon caches, settings scale and
-        ``last_character``, then the on-disk folder.
-        """
+        """Remove a custom character folder and every reference to it."""
 
         if self._closed:
             return False, "程序正在退出。"
@@ -698,14 +564,10 @@ class PetManager(QObject):
             self._dismiss_window(window)
 
         try:
-            shutil.rmtree(folder)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
+            self.repository.delete_character_folder(character)
+        except Exception as exc:
             log.warning("删除角色目录失败：%s", exc)
             if window_position is not None and window_visible and not self._closed:
-                # The folder could not be removed, so put the pet back rather
-                # than leaving the desktop one classmate short.
                 self.spawn(character, position=window_position, drop_in=False)
             return False, f"删除角色目录失败：{exc}"
 
@@ -723,7 +585,6 @@ class PetManager(QObject):
         self._update_tray()
         return True, f"已删除「{character.name}」，角色目录也已清理。"
 
-    # Friendly alias for menu/shortcut code and older callers.
     remove_character = delete_character
 
     def summon_character(self, character: CharacterConfig) -> PetWindow | None:
@@ -735,6 +596,7 @@ class PetManager(QObject):
                 existing.show()
             existing.raise_()
             self.activate(existing)
+            self._sync_watcher()
             existing.say(self._rng.choice(["我回来了！", "叫我干嘛？", "这里还有位置。"]), priority=1)
             return existing
         return self.spawn(character)
@@ -750,6 +612,7 @@ class PetManager(QObject):
                 (other for other in self._windows if other is not window and other.isVisible()),
                 None,
             )
+        self._sync_watcher()
         self._update_tray()
 
     def toggle_visibility(self) -> None:
@@ -770,6 +633,7 @@ class PetManager(QObject):
                     self._rng.choice(["我回来了！", "刚刚是不是想我了？", "休息够了，继续整活。"]),
                     priority=1,
                 )
+        self._sync_watcher()
         self._update_tray()
 
     def show_all(self) -> None:
@@ -777,11 +641,13 @@ class PetManager(QObject):
             if not window.isVisible():
                 window.show()
             window.raise_()
+        self._sync_watcher()
         self._update_tray()
 
     def hide_all(self) -> None:
         for window in self._windows:
             window.hide()
+        self._sync_watcher()
         self._update_tray()
 
     # ------------------------------------------------------------------
@@ -808,6 +674,18 @@ class PetManager(QObject):
                 window.wake_up(by_user=True)
         self.update_tooltip()
 
+    def start_pomodoro_all(self, minutes: float = 25.0) -> None:
+        for window in self._windows:
+            if window.isVisible() and not window.sleeping:
+                window.start_pomodoro(minutes)
+        self.update_tooltip()
+
+    def stop_pomodoro_all(self) -> None:
+        for window in self._windows:
+            if window.mode == "study":
+                window.stop_studying()
+        self.update_tooltip()
+
     # ------------------------------------------------------------------
     # preferences
     # ------------------------------------------------------------------
@@ -820,10 +698,7 @@ class PetManager(QObject):
 
     def set_auto_watch_enabled(self, enabled: bool) -> None:
         self.settings.auto_watch = bool(enabled)
-        if enabled:
-            self._watcher.start()
-        else:
-            self._watcher.stop()
+        self._sync_watcher()
         self.save_settings()
         self._update_tray()
 
@@ -835,8 +710,48 @@ class PetManager(QObject):
             self.audio.sfx("sparkle")
         self._update_tray()
 
+    def set_tts_enabled(self, enabled: bool) -> None:
+        self.settings.tts_enabled = bool(enabled)
+        self.audio.set_tts_enabled(self.settings.tts_enabled)
+        self.save_settings()
+        self._update_tray()
+
+    def set_tts_rate(self, rate: int) -> None:
+        self.settings.tts_rate = max(-4, min(4, int(rate)))
+        self.audio.set_tts_rate(self.settings.tts_rate)
+        self.save_settings()
+
+    def set_tts_voice(self, voice: str) -> None:
+        self.settings.tts_voice = str(voice or "auto").strip() or "auto"
+        self.audio.set_tts_voice(self.settings.tts_voice)
+        self.save_settings()
+
+    def test_tts_voice(self) -> bool:
+        target = self.active_window
+        character = target.config if target is not None else (self.characters[0] if self.characters else None)
+        if character is None:
+            return False
+        return self.audio.speak_tts(
+            character,
+            f"你好呀！我是{character.name}，真人神经语音和口型同步已经就绪啦！",
+            force=True,
+        )
+
+    def set_social_enabled(self, enabled: bool) -> None:
+        self.settings.social_enabled = bool(enabled)
+        self._sync_watcher()
+        self.save_settings()
+        self._update_tray()
+
+    def apply_face_rig(self, slug: str, face_rig: dict[str, Any] | None) -> None:
+        """Hot-push calibrated 2.5D face landmarks to a live window if open."""
+
+        window = self.window_for_slug(slug)
+        if window is not None:
+            window.set_face_rig(face_rig)
+
     def set_max_pets(self, value: int) -> None:
-        self.settings.max_pets = max(1, min(6, int(value)))
+        self.settings.max_pets = max(1, min(MAX_PETS_LIMIT, int(value)))
         self.save_settings()
         self._update_tray()
 
@@ -862,9 +777,7 @@ class PetManager(QObject):
     def _on_activity(self, category: str) -> None:
         if not self.settings.auto_watch:
             return
-        import time as _time
-
-        now = _time.monotonic()
+        now = time.monotonic()
         if now - self._last_activity_reaction < 70.0:
             return
         candidates = [w for w in self._windows if w.isVisible()]
@@ -876,31 +789,36 @@ class PetManager(QObject):
         self.update_tooltip()
 
     # ------------------------------------------------------------------
-    # mischief
+    # mischief (opt-in; default OFF in Settings)
     # ------------------------------------------------------------------
     def _on_rage(self, window: PetWindow, line: str) -> None:
-        if not self.settings.mischief_enabled:
-            return
         self.activate(window)
-        screen = QGuiApplication.screenAt(window.window_center()) or QGuiApplication.primaryScreen()
-        if screen is None:
+        if not self.settings.mischief_enabled or self._closed:
             return
-        # One giant screaming face.
-        for old in list(self._overlays):
-            try:
-                old.close()
-            except Exception:
-                pass
-        head = window.composed_head("angry")
-        overlay = RageOverlay(screen.geometry(), head, window.config, line, duration=3.05)
-        overlay.finished.connect(lambda o=overlay: self._forget_overlay(o))
-        self._overlays.append(overlay)
-        overlay.start()
+        screen = QGuiApplication.screenAt(window.window_center()) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            overlay = RageOverlay(
+                screen.geometry(),
+                window.composed_head("angry"),
+                window.config,
+                line,
+                duration=3.1,
+            )
+            overlay.finished.connect(lambda o=overlay: self._forget_overlay(o))
+            self._overlays.append(overlay)
+            overlay.start()
+        ref = weakref.ref(window)
 
-        self._schedule(420, lambda w=weakref.ref(window), l=line: self._show_rage_notes(w, l))
-        self._schedule(920, lambda w=weakref.ref(window): self._start_mouse_theft(w))
+        def _fire_notes() -> None:
+            self._show_rage_notes(ref, line)
 
-    def _show_rage_notes(self, window_ref: weakref.ReferenceType, line: str) -> None:
+        def _fire_theft() -> None:
+            self._start_mouse_theft(ref)
+
+        self._schedule(450, _fire_notes)
+        self._schedule(800, _fire_theft)
+
+    def _show_rage_notes(self, window_ref: weakref.ReferenceType[PetWindow], line: str) -> None:
         if not self.settings.mischief_enabled or self._closed:
             return
         window = window_ref()
@@ -935,14 +853,14 @@ class PetManager(QObject):
             note.show()
             note.raise_()
 
-    def _start_mouse_theft(self, window_ref: weakref.ReferenceType) -> None:
+    def _start_mouse_theft(self, window_ref: weakref.ReferenceType[PetWindow]) -> None:
         if not self.settings.mischief_enabled or self._closed:
             return
         window = window_ref()
         if window is None or not window.isVisible():
             return
 
-        def target():
+        def target() -> QPoint:
             from PyQt6.QtGui import QCursor
 
             win = window_ref()
@@ -1034,13 +952,6 @@ class PetManager(QObject):
             action.setEnabled(False)
 
     def add_wardrobe_actions(self, menu: QMenu, window: PetWindow) -> None:
-        """Small accessories only: head_top / face / hand.
-
-        There is deliberately no clothing category and no torso mount, so a
-        catalogue item can never be stretched across an arbitrary silhouette.
-        Custom characters without ``costumes/`` get no wardrobe entry at all.
-        """
-
         if not window.config.has_costumes:
             return
         for category, items in self.catalog.categories():
@@ -1075,8 +986,10 @@ class PetManager(QObject):
         pat = menu.addAction("摸摸头（滚轮也能摸）")
         pat.triggered.connect(lambda _=False, w=window: w.pat(force=True))
 
+        custom_labels = load_animation_labels(BUNDLED_ANIMATIONS_DIR)
+        custom_labels.update(load_animation_labels(USER_ANIMATIONS_DIR))
         perform_menu = self._style_menu(menu.addMenu("🎭 表演动作"))
-        for label, act_key, dur in (
+        for default_label, act_key, dur in (
             ("👋 挥手打招呼", "wave", 2.6),
             ("💃 开心转圈跳舞", "dance", 3.4),
             ("🙆 伸个大懒腰", "stretch", 2.8),
@@ -1084,6 +997,7 @@ class PetManager(QObject):
             ("🫶 害羞比心", "shy", 2.8),
             ("🙇 鞠躬致谢", "bow", 2.4),
         ):
+            label = custom_labels.get(act_key, default_label)
             act = perform_menu.addAction(label)
             act.triggered.connect(
                 lambda _=False, w=window, k=act_key, d=dur: w.perform_action(k, d)
@@ -1122,8 +1036,6 @@ class PetManager(QObject):
         for character in self.characters:
             existing = self.window_for_slug(character.slug)
             if existing is not None and existing.isVisible():
-                # Clicking an already summoned classmate puts it back in the
-                # tray, so the same menu item toggles "summon / dismiss".
                 label = f"收起 {character.name}"
                 action = QAction(self.character_icon(character), label, summon_menu)
                 action.setToolTip("再点一次就把这位同学收起至托盘。")
@@ -1155,13 +1067,36 @@ class PetManager(QObject):
             sleep.triggered.connect(lambda _=False, w=window: w.sleep_now(auto=False))
 
         if window.mode == "study":
-            study = menu.addAction("下课，别学了")
+            rem = int(window.pomodoro_remaining())
+            mins, secs = divmod(rem, 60)
+            stop_label = (
+                f"🍅 结束番茄钟（剩 {mins:02d}:{secs:02d}）"
+                if window._study_is_pomodoro
+                else "下课，别学了"
+            )
+            study = menu.addAction(stop_label)
             study.triggered.connect(lambda _=False, w=window: w.stop_studying())
         else:
-            study = menu.addAction("陪我学习 30 秒")
-            study.triggered.connect(lambda _=False, w=window: w.study_now())
-            if window.sleeping:
-                study.setEnabled(False)
+            pomo_today = self.settings.today_pomodoro_count()
+            pomo_title = (
+                f"🍅 番茄钟陪学（今日 {pomo_today} 个）"
+                if pomo_today > 0
+                else "🍅 番茄钟陪学"
+            )
+            pomo_menu = self._style_menu(menu.addMenu(pomo_title))
+            pomo_menu.setEnabled(not window.sleeping)
+            for label, pomo_mins in (
+                ("🍅 25 分钟标准番茄钟", 25.0),
+                ("⚡ 15 分钟轻专注", 15.0),
+                ("🔥 45 分钟深度专注", 45.0),
+            ):
+                act = pomo_menu.addAction(label)
+                act.triggered.connect(
+                    lambda _=False, w=window, m=pomo_mins: w.start_pomodoro(m)
+                )
+            pomo_menu.addSeparator()
+            quick = pomo_menu.addAction("📖 快速陪学 30 秒")
+            quick.triggered.connect(lambda _=False, w=window: w.study_now(30.0, pomodoro=False))
 
         rage_label = "让它暴走"
         if window.model.rage_cooldown > 0:
@@ -1213,17 +1148,15 @@ class PetManager(QObject):
                 self._settings_dialog.show()
                 self._settings_dialog.raise_()
                 self._settings_dialog.activateWindow()
+                return
             except RuntimeError:
                 self._settings_dialog = None
-            return
         QTimer.singleShot(0, self._open_settings)
 
     def _open_settings(self) -> None:
         if self._closed or self._settings_dialog is not None:
             return
         dialog = SettingsDialog(self)
-        # Settings is deliberately non-modal: pets keep roaming, can be
-        # dragged, petted and fed while the panel is open.
         dialog.setWindowModality(Qt.WindowModality.NonModal)
         dialog.finished.connect(lambda _result=0, d=dialog: self._settings_closed(d))
         self._settings_dialog = dialog
@@ -1269,7 +1202,3 @@ class PetManager(QObject):
     def _on_stats_changed(self, window: PetWindow) -> None:
         if self.active_window is window:
             self.update_tooltip()
-
-
-# Small forward-declaration helper so attach_tray can be typed without a cycle.
-AnyTray = object

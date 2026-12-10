@@ -4,9 +4,9 @@ Two very different kinds of files are involved:
 
 * **Bundled resources** (``assets/``, ``characters/``) are read-only and, in a
   PyInstaller build, live inside the exe bundle.  They are only ever read.
-* **Writable state** (settings, logs, imported faces, an editable copy of the
-  characters) must live in a normal user folder.  In a frozen build that is
-  ``%APPDATA%\\Deskling`` (with fallbacks), never the exe folder or the
+* **Writable state** (settings, logs, user-imported animations, an editable
+  copy of the characters) must live in a normal user folder.  In a frozen build
+  that is ``%APPDATA%\\Deskling`` (with fallbacks), never the exe folder or the
   temporary extraction directory.
 """
 
@@ -33,10 +33,11 @@ def _resource_root() -> Path:
 
 
 APP_ROOT = _resource_root()
-PACKAGE_DIR = APP_ROOT / "petapp"
 ASSETS_DIR = APP_ROOT / "assets"
 ITEMS_DIR = ASSETS_DIR / "items"
 SOUNDS_DIR = ASSETS_DIR / "sounds"
+#: Read-only bundled VRMA motion clips shipped with the application.
+BUNDLED_ANIMATIONS_DIR = ASSETS_DIR / "animations"
 SCREENSHOTS_DIR = APP_ROOT / "screenshots"
 #: Characters shipped inside the exe / repository.
 BUNDLED_CHARACTERS_DIR = APP_ROOT / "characters"
@@ -87,18 +88,44 @@ else:
     DATA_DIR = APP_ROOT / "data"
     CHARACTERS_DIR = BUNDLED_CHARACTERS_DIR
 
+#: Writable directory for user-downloaded / user-imported custom animations and labels.
+USER_ANIMATIONS_DIR = DATA_DIR / "animations"
+#: Writable local disk caches (e.g., CC0 model store thumbnails, offline TTS clips).
+CACHE_DIR = DATA_DIR / "cache"
+CC0_THUMBS_CACHE_DIR = CACHE_DIR / "cc0_thumbs"
+TTS_CACHE_DIR = CACHE_DIR / "tts"
+
 ICON_FILE = ASSETS_DIR / "icon.png"
 CATALOG_FILE = ITEMS_DIR / "catalog.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 LOG_FILE = DATA_DIR / "deskling.log"
 LOCK_FILE = DATA_DIR / "deskling.lock"
-STATE_FILE = DATA_DIR / "session.json"
-
 
 
 def ensure_data_dir() -> Path:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     return DATA_DIR
+
+
+def ensure_user_animations_dir() -> Path:
+    """Return the writable user animations directory, creating it if needed."""
+
+    USER_ANIMATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    return USER_ANIMATIONS_DIR
+
+
+def ensure_cc0_thumbs_cache_dir() -> Path:
+    """Return the writable CC0 thumbnail disk cache directory, creating it if needed."""
+
+    CC0_THUMBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return CC0_THUMBS_CACHE_DIR
+
+
+_MODEL_3D_FILES: tuple[str, ...] = ("model.vrm", "model.glb", "anime25d.json")
+
+
+def _folder_has_3d_asset(folder: Path) -> bool:
+    return any((folder / name).is_file() for name in _MODEL_3D_FILES)
 
 
 def ensure_characters_dir() -> Path:
@@ -108,6 +135,11 @@ def ensure_characters_dir() -> Path:
     build, disappear when the app exits), so they are copied once into the
     user data folder.  Everything afterwards — adding a classmate, replacing
     PNGs, importing a face — happens in that writable copy.
+
+    When upgrading from an older 2D build whose ``%APPDATA%\\Deskling\\characters``
+    already exists without 3D/2.5D model files, missing bundled ``model.vrm``,
+    ``model.glb``, ``anime25d.json`` (and ``body_full.png``) files are synced in
+    non-destructively so bundled classmates upgrade to 3D automatically.
     """
 
     directory = CHARACTERS_DIR
@@ -123,6 +155,16 @@ def ensure_characters_dir() -> Path:
             continue
         target = directory / source.name
         if target.exists():
+            # Non-destructive upgrade from legacy 2D character copies
+            if _folder_has_3d_asset(source) and not _folder_has_3d_asset(target):
+                for fname in (*_MODEL_3D_FILES, "body_full.png"):
+                    src_file = source / fname
+                    dst_file = target / fname
+                    if src_file.is_file() and not dst_file.exists():
+                        try:
+                            shutil.copy2(src_file, dst_file)
+                        except OSError:
+                            log.warning("补齐 3D 角色模型失败：%s", src_file, exc_info=True)
             continue
         try:
             shutil.copytree(source, target)

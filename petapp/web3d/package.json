@@ -1,19 +1,18 @@
 {
   "name": "web3d",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "version": "3.0.0",
+  "description": "Deskling embedded Three.js + VRM 3D/2.5D renderer",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "esbuild src/pet3d.js --bundle --minify --format=iife --outfile=dist/pet3d.bundle.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
   "dependencies": {
     "@pixiv/three-vrm": "^3.6.0",
     "@pixiv/three-vrm-animation": "^3.6.0",
-    "esbuild": "^0.28.2",
     "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

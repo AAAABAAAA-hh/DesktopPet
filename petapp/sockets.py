@@ -58,6 +58,8 @@ DEFAULT_PROP_MOUNT = "hand"
 
 
 def clamp(value: float, low: float, high: float) -> float:
+    if math.isnan(value):
+        return value
     return max(low, min(high, value))
 
 

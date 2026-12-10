@@ -10,6 +10,7 @@ from PyQt6.QtCore import QRect, QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 
 from .config import Catalog, CharacterConfig, FoodItem, PropItem, WardrobeItem
+from .image_utils import qimage_rgba_view
 from .sockets import MountPoint, mount_rect
 
 log = logging.getLogger(__name__)
@@ -34,12 +35,9 @@ def _pixmap_has_content(pixmap: QPixmap, threshold: int = 20) -> bool:
 
     if pixmap.isNull():
         return False
-    image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
-    width, height = image.width(), image.height()
+    _, data, width, height, stride = qimage_rgba_view(pixmap.toImage())
     if width < 2 or height < 2:
         return False
-    stride = image.bytesPerLine()
-    data = bytes(image.constBits().asstring(image.sizeInBytes()))
     step_x = max(1, width // 48)
     step_y = max(1, height // 48)
     for y in range(0, height, step_y):
@@ -398,6 +396,7 @@ class CharacterAssets:
         )
 
     def invalidate(self) -> None:
+        self._canvas_cache.clear()
         self._body_cache.clear()
         self._head_cache.clear()
         self._part_cache.clear()

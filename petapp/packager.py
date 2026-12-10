@@ -37,6 +37,7 @@ from PyQt6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QP
 
 from . import ai_recreate, cloud_ai, vision
 from .config import CharacterConfig, load_character
+from .image_utils import qimage_rgba_view
 from .motion import MotionProfile
 from .skeleton import build_skeleton
 from .sockets import default_mount_points
@@ -80,6 +81,39 @@ class LayerGeometry:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_character_identity(
+    source: Path,
+    characters_dir: Path,
+    *,
+    name: str | None,
+    slug: str | None,
+    existing_slugs: set[str] | None,
+    existing_names: set[str] | None,
+    default_name: str = "新同学",
+    opaque_slug_on_name_collision: bool = False,
+) -> tuple[str, str]:
+    """Resolve a collision-proof ``(display_name, folder_slug)`` pair."""
+
+    if name is None:
+        resolved_name = _display_name(source.stem)
+    else:
+        resolved_name = str(name).strip()
+        if not resolved_name:
+            raise ValueError("角色名称不能为空，请填写一个名字。")
+    resolved_name = (resolved_name or default_name)[:24]
+    existing_names_set = set(existing_names or ())
+    name_collision = resolved_name in existing_names_set
+    if name_collision:
+        resolved_name = _unique_name(resolved_name, existing_names_set)
+    slug_seed = slug if slug else ("" if (opaque_slug_on_name_collision and name_collision) else resolved_name)
+    resolved_slug = _unique_slug(
+        slug_seed,
+        set(existing_slugs or ()),
+        characters_dir,
+    )
+    return resolved_name, resolved_slug
+
+
 def package_character(
     source: Path | str,
     characters_dir: Path | str,
@@ -111,27 +145,7 @@ def package_character(
     image_api_model: str = "",
     progress_cb: Any = None,
 ) -> CharacterConfig:
-    """Build a complete layered character folder and return its config.
-
-    ``existing_slugs`` / ``existing_names`` keep imports from colliding.
-    ``motion`` accepts the same nested mapping documented by
-    :class:`petapp.motion.MotionProfile`; omitted values use safe defaults.
-
-    ``posture`` is the settings-dialog choice: ``"stand"`` lets a tall sprite
-    walk around, while ``"sit"`` (坐姿趴桌) pins it in place by setting
-    ``bust_mode``.  ``bust_mode`` is the lower-level override used by tests and
-    tools; an explicit value wins over automatic sticker detection.
-
-    ``big_head`` is a tri-state option for tall/full-body or real-photo art:
-    ``None`` auto-detects (photo sticker, very tall subject, or tiny head),
-    ``True`` forces the 1.4x bobble-head composition, and ``False`` keeps the
-    original proportions.  ``head_scale`` is the enlargement factor (1.1–2.0).
-
-    ``ai_cutout`` is a tri-state option for background removal: ``None`` uses
-    local rembg or OpenCV GrabCut when installed, ``True`` tries those optional
-    paths and falls back locally when unavailable, ``False`` always uses the
-    bundled flood-fill/sticker path.  No network access is performed here.
-    """
+    """Build a complete layered character folder and return its config."""
 
     source = Path(source)
     characters_dir = Path(characters_dir)
@@ -140,20 +154,14 @@ def package_character(
 
     # Direct .vrm or .glb 3D model import
     if source.suffix.lower() in {".vrm", ".glb"}:
-        if name is None:
-            resolved_name = _display_name(source.stem)
-        else:
-            resolved_name = str(name).strip()
-            if not resolved_name:
-                raise ValueError("角色名称不能为空，请填写一个名字。")
-        resolved_name = (resolved_name or "3D新同学")[:24]
-        existing_names_set = set(existing_names or ())
-        if resolved_name in existing_names_set:
-            resolved_name = _unique_name(resolved_name, existing_names_set)
-        resolved_slug = _unique_slug(
-            slug if slug else resolved_name,
-            set(existing_slugs or ()),
+        resolved_name, resolved_slug = _resolve_character_identity(
+            source,
             characters_dir,
+            name=name,
+            slug=slug,
+            existing_slugs=existing_slugs,
+            existing_names=existing_names,
+            default_name="3D新同学",
         )
         if source.suffix.lower() == ".glb":
             folder = cloud_ai.package_glb_character(
@@ -177,76 +185,41 @@ def package_character(
             )
         return load_character(folder)
 
-    # Zero-key free cloud true 3D .glb generation via public Tencent Hunyuan3D-2 Space
-    if generation_mode == "free_hunyuan3d":
-        if name is None:
-            resolved_name = _display_name(source.stem)
-        else:
-            resolved_name = str(name).strip()
-            if not resolved_name:
-                raise ValueError("角色名称不能为空，请填写一个名字。")
-        resolved_name = (resolved_name or "3D新角色")[:24]
-        existing_names_set = set(existing_names or ())
-        if resolved_name in existing_names_set:
-            resolved_name = _unique_name(resolved_name, existing_names_set)
-        resolved_slug = _unique_slug(
-            slug if slug else resolved_name,
-            set(existing_slugs or ()),
+    # Cloud 3D .glb generation (Hunyuan3D or Tripo3D)
+    if generation_mode in {"free_hunyuan3d", "tripo3d"}:
+        resolved_name, resolved_slug = _resolve_character_identity(
+            source,
             characters_dir,
+            name=name,
+            slug=slug,
+            existing_slugs=existing_slugs,
+            existing_names=existing_names,
+            default_name="3D新角色",
         )
-        tmp_glb = characters_dir / f"._{resolved_slug}_hunyuan.glb"
+        tag = "hunyuan" if generation_mode == "free_hunyuan3d" else "tripo"
+        tmp_glb = characters_dir / f"._{resolved_slug}_{tag}.glb"
+        default_sub = "混元 3D 云端生成3D 角色" if tag == "hunyuan" else "Tripo3D 云端生成3D 角色"
         try:
-            cloud_ai.generate_free_hunyuan3d_glb(
-                source,
-                tmp_glb,
-                hf_token=hf_token,
-                progress_cb=progress_cb,
-            )
+            if tag == "hunyuan":
+                cloud_ai.generate_free_hunyuan3d_glb(
+                    source,
+                    tmp_glb,
+                    hf_token=hf_token,
+                    progress_cb=progress_cb,
+                )
+            else:
+                cloud_ai.generate_tripo3d_glb(
+                    source,
+                    tmp_glb,
+                    api_key=tripo_api_key,
+                    progress_cb=progress_cb,
+                )
             folder = cloud_ai.package_glb_character(
                 tmp_glb,
                 characters_dir,
                 name=resolved_name,
                 slug=resolved_slug,
-                subtitle=(str(subtitle or "").strip() or "混元 3D 云端生成3D 角色")[:60],
-                scale=max(0.45, min(1.35, float(scale))),
-                accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
-                preview_source=source,
-            )
-        finally:
-            tmp_glb.unlink(missing_ok=True)
-        return load_character(folder)
-
-    # Cloud AI true 3D .glb generation via Tripo3D API
-    if generation_mode == "tripo3d":
-        if name is None:
-            resolved_name = _display_name(source.stem)
-        else:
-            resolved_name = str(name).strip()
-            if not resolved_name:
-                raise ValueError("角色名称不能为空，请填写一个名字。")
-        resolved_name = (resolved_name or "3D新角色")[:24]
-        existing_names_set = set(existing_names or ())
-        if resolved_name in existing_names_set:
-            resolved_name = _unique_name(resolved_name, existing_names_set)
-        resolved_slug = _unique_slug(
-            slug if slug else resolved_name,
-            set(existing_slugs or ()),
-            characters_dir,
-        )
-        tmp_glb = characters_dir / f"._{resolved_slug}_tripo.glb"
-        try:
-            cloud_ai.generate_tripo3d_glb(
-                source,
-                tmp_glb,
-                api_key=tripo_api_key,
-                progress_cb=progress_cb,
-            )
-            folder = cloud_ai.package_glb_character(
-                tmp_glb,
-                characters_dir,
-                name=resolved_name,
-                slug=resolved_slug,
-                subtitle=(str(subtitle or "").strip() or "Tripo3D 云端生成3D 角色")[:60],
+                subtitle=(str(subtitle or "").strip() or default_sub)[:60],
                 scale=max(0.45, min(1.35, float(scale))),
                 accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
                 preview_source=source,
@@ -288,10 +261,18 @@ def package_character(
         use_ai_cutout = vision.rembg_available() or vision.opencv_available()
     else:
         use_ai_cutout = bool(ai_cutout)
+    if progress_cb:
+        progress_cb("正在进行智能抠图与轮廓分割…")
     cutout, sticker_mode, cutout_method = _prepare_subject(image, use_ai_cutout)
-    if recreate_3d:
+    want_local_stylize = recreate_3d or generation_mode == "local_anime25d"
+    want_anime25d = want_local_stylize or generation_mode in {"anime25d", "cloud_anime"}
+    if want_local_stylize:
+        if progress_cb:
+            progress_cb("正在本地 AI 二次元幻化与风格化渲染…")
         cutout = ai_recreate.stylize_anime(cutout, style=anime_style)
         cutout_method = f"{cutout_method}+anime3d"
+        if big_head is None:
+            big_head = False
     canvas, content = _place_on_canvas(cutout)
     geometry = _measure_layers(canvas)
     head_layer, body_layer = _slice_layers(canvas, geometry)
@@ -329,27 +310,15 @@ def package_character(
     # deprecated compatibility argument but is intentionally a no-op.
     _ = generate_expressions
 
-    if name is None:
-        resolved_name = _display_name(source.stem)
-    else:
-        resolved_name = str(name).strip()
-        if not resolved_name:
-            raise ValueError("角色名称不能为空，请填写一个名字。")
-    if not resolved_name:
-        resolved_name = "新同学"
-    resolved_name = resolved_name[:24]
-    existing_names = set(existing_names or ())
-    name_collision = resolved_name in existing_names
-    if name_collision:
-        resolved_name = _unique_name(resolved_name, existing_names)
-    # A repeated display name must also get an opaque id rather than a
-    # name+number folder, so two imports can never look like the same
-    # character on disk.  Distinct names keep their readable slug.
-    slug_seed = slug if slug else ("" if name_collision else resolved_name)
-    resolved_slug = _unique_slug(
-        slug_seed,
-        set(existing_slugs or ()),
+    resolved_name, resolved_slug = _resolve_character_identity(
+        source,
         characters_dir,
+        name=name,
+        slug=slug,
+        existing_slugs=existing_slugs,
+        existing_names=existing_names,
+        default_name="新同学",
+        opaque_slug_on_name_collision=True,
     )
     palette = _accent_colour(canvas) if accent is None else _safe_accent(accent)
 
@@ -440,14 +409,23 @@ def package_character(
             json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        if recreate_3d or generation_mode == "cloud_anime":
+        if want_anime25d:
+            if progress_cb:
+                progress_cb("正在提取面部与眼部关键点以启用 2.5D 眨眼与表情…")
+            style_tag = (
+                "3d_anime"
+                if generation_mode == "cloud_anime"
+                else ("original" if generation_mode == "anime25d" and not want_local_stylize else anime_style)
+            )
+            meta_25d: dict[str, Any] = {
+                "mode": "anime25d",
+                "style": style_tag,
+            }
+            face_rig = vision.detect_face_landmarks(canvas)
+            if face_rig is not None:
+                meta_25d["face_rig"] = face_rig
             (folder / "anime25d.json").write_text(
-                json.dumps(
-                    {"mode": "anime25d", "style": "3d_anime" if generation_mode == "cloud_anime" else anime_style},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n",
+                json.dumps(meta_25d, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         (folder / "config.json").write_text(
@@ -517,6 +495,14 @@ def _prepare_subject(
             cropped = _crop_alpha(_to_rgba(grabcut))
             if cropped.width() >= 8 and cropped.height() >= 8:
                 return cropped, False, "grabcut"
+        # Flat solid background (e.g. cloud anime redraw on #FFFFFF): fall back
+        # cleanly to border-connected flood-fill before failing!
+        if background is not None and match >= BG_MIN_BORDER_MATCH:
+            cutout = _flood_remove(rgba, background)
+            if cutout is not None:
+                cropped = _crop_alpha(cutout)
+                if cropped.width() >= 8 and cropped.height() >= 8 and not _corners_still_opaque(cropped):
+                    return cropped, False, "flood-fill"
         raise ValueError(
             "无法去除照片背景：rembg 与 OpenCV GrabCut 均不可用。"
             "请执行 `pip install rembg onnxruntime opencv-python-headless` 后重试。"
@@ -540,10 +526,7 @@ def _prepare_subject(
 def _corners_still_opaque(image: QImage) -> bool:
     """Detect a background that survived keying around the subject."""
 
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(image)
     patch = max(3, min(width, height) // 18)
     corners = (
         (0, 0),
@@ -584,14 +567,11 @@ def _scaled_for_work(image: QImage) -> QImage:
 
 
 def _has_real_transparency(image: QImage) -> bool:
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
+    _, data, width, height, stride = qimage_rgba_view(image)
     step_x = max(1, width // 90)
     step_y = max(1, height // 90)
     transparent = 0
     samples = 0
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
     for y in range(0, height, step_y):
         row = y * stride
         for x in range(0, width, step_x):
@@ -604,9 +584,7 @@ def _has_real_transparency(image: QImage) -> bool:
 def _background_colour(rgba: QImage) -> tuple[tuple[int, int, int] | None, float]:
     """Most common border colour plus the fraction of border pixels matching it."""
 
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(rgba)
     step_x = max(1, width // 90)
     step_y = max(1, height // 90)
     samples: list[bytes] = []
@@ -649,9 +627,8 @@ def _distance(r1: int, g1: int, b1: int, r2: int, g2: int, b2: int) -> float:
 def _flood_remove(rgba: QImage, background: tuple[int, int, int]) -> QImage | None:
     """Remove background pixels connected to the image border."""
 
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytearray(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, raw_bytes, width, height, stride = qimage_rgba_view(rgba)
+    data = bytearray(raw_bytes)
     bg_r, bg_g, bg_b = background
     tolerance = BG_TOLERANCE
     removed = bytearray(width * height)
@@ -868,10 +845,7 @@ def _skeleton_document(
 ) -> dict:
     """Build the normalized skeleton/mesh document for the final canvas."""
 
-    rgba = _to_rgba(canvas)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(canvas)
 
     def alpha_at(x: int, y: int) -> int:
         x = max(0, min(width - 1, int(x)))
@@ -888,10 +862,7 @@ def _skeleton_document(
 
 
 def _alpha_bbox(image: QImage) -> QRect:
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(image)
     left, top, right, bottom = width, height, -1, -1
     for y in range(height):
         row = y * stride
@@ -911,10 +882,7 @@ def _alpha_bbox(image: QImage) -> QRect:
 
 
 def _row_alpha_widths(image: QImage) -> tuple[list[int], bytes, int]:
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(image)
     widths = [0] * height
     for y in range(height):
         row = y * stride
@@ -1093,10 +1061,8 @@ def _enlarge_head(
 
 
 def _mask_rows(image: QImage, keep_top: int, keep_bottom: int) -> QImage:
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytearray(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, raw_bytes, width, height, stride = qimage_rgba_view(image)
+    data = bytearray(raw_bytes)
     for y in range(height):
         if keep_top <= y < keep_bottom:
             continue
@@ -1165,19 +1131,34 @@ _GENERIC_SLUGS = frozenset(
 )
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
 def _unique_slug(name: str, existing: set[str], characters_dir: Path) -> str:
     """Allocate a collision-proof character folder id.
 
     A readable name-based slug is used when it is free and not a generic
-    filename.  On any collision (or for ``images``-style names) a stable
-    ``char_001``, ``char_002``... id is allocated, so another import can never
-    reuse or overwrite an existing character directory.
+    filename or Windows reserved device name.  On any collision (or for
+    ``images``-style names) a stable ``char_001``, ``char_002``... id is
+    allocated, so another import can never reuse or overwrite an existing
+    character directory.
     """
 
     base = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff-]+", "_", name).strip("_")
+    lower_base = base.lower()
     generic = (
         not base
-        or base.lower() in _GENERIC_SLUGS
+        or lower_base in _GENERIC_SLUGS
+        or lower_base in _WINDOWS_RESERVED_NAMES
         or bool(
             re.fullmatch(
                 r"(?i)(img|image|dsc|dscn|photo|picture|screenshot|微信图片)[ _-]*\d*",
@@ -1203,10 +1184,7 @@ def _safe_accent(value: str) -> str:
 
 
 def _accent_colour(image: QImage) -> str:
-    rgba = _to_rgba(image)
-    width, height = rgba.width(), rgba.height()
-    stride = rgba.bytesPerLine()
-    data = bytes(rgba.constBits().asstring(rgba.sizeInBytes()))
+    _, data, width, height, stride = qimage_rgba_view(image)
     step = max(1, min(width, height) // 72)
     colourful: list[tuple[int, int, int, int]] = []
     for y in range(0, height, step):

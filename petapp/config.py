@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from . import net
 from .motion import MotionProfile
 from .sockets import (
     ACCESSORY_SLOTS,
@@ -26,8 +27,6 @@ from .sockets import (
 
 log = logging.getLogger(__name__)
 
-KNOWN_EXPRESSIONS = ("normal", "blink", "happy", "angry", "hit", "sleep", "eat", "sad", "smug")
-
 #: Body textures a character may provide.  Every missing pose falls back to
 #: ``body.png`` so a plain one-image character keeps working unchanged.
 POSE_NAMES = ("idle", "sit", "walk_left", "walk_right", "drag")
@@ -42,12 +41,9 @@ POSE_ALIASES = {
 #: classmates: they can be hidden/re-summoned but never deleted from the
 #: settings panel.  The slugs are stable across translations.
 SYSTEM_CHARACTER_SLUGS: tuple[str, ...] = ("xiaoman", "laowang", "linlin", "elaina")
-SYSTEM_CHARACTER_NAMES: tuple[str, ...] = ("小满", "老王", "林林", "伊蕾娜")
-#: Backwards-friendly aliases for callers that used another name.
-INITIAL_CHARACTER_SLUGS = SYSTEM_CHARACTER_SLUGS
-PROTECTED_CHARACTER_SLUGS = SYSTEM_CHARACTER_SLUGS
-BUILTIN_CHARACTER_SLUGS = SYSTEM_CHARACTER_SLUGS
-INITIAL_CHARACTER_NAMES = SYSTEM_CHARACTER_NAMES
+
+#: Shared hard cap for simultaneous desktop pets across Settings, Manager and UI.
+MAX_PETS_LIMIT = 6
 
 
 def is_system_character(character_or_slug: Any) -> bool:
@@ -55,11 +51,6 @@ def is_system_character(character_or_slug: Any) -> bool:
 
     slug = getattr(character_or_slug, "slug", character_or_slug)
     return str(slug or "").strip() in SYSTEM_CHARACTER_SLUGS
-
-
-#: Readable aliases used by tests / integrations.
-is_initial_character = is_system_character
-is_builtin_character = is_system_character
 
 
 def _as_bool(value: Any, fallback: bool = False) -> bool:
@@ -72,6 +63,8 @@ def _as_bool(value: Any, fallback: bool = False) -> bool:
     if value is None:
         return fallback
     return bool(value)
+
+
 DEFAULT_ACCENT = "#7B68EE"
 DEFAULT_CANVAS = (360.0, 540.0)
 DEFAULT_HEAD_RECT = (0.14, 0.025, 0.72, 0.46)
@@ -97,13 +90,16 @@ DEFAULT_RIG_PIVOTS: dict[str, tuple[float, float]] = {
 }
 
 DEFAULT_LINES: dict[str, list[str]] = {
-    "greet": ["我来啦。右边托盘可以召唤更多室友，右键我还能换装。"],
+    "greet": ["我来啦。右边托盘可以召唤更多伙伴，右键我还能互动和表演动作。"],
     "idle": ["今天也是摸鱼的一天。", "桌面挺干净，适合躺平。"],
     "poke": ["别戳啦！", "再戳我要生气了。", "你手怎么这么欠呢？"],
-    "body": ["喂，摸哪儿呢？", "别乱戳，我这纸片身子金贵着呢。"],
+    "cheek": ["唔……脸颊被戳扁啦！", "别捏我的脸啦，会红的！", "喂！脸颊不是麻糬！"],
+    "head_top": ["嘿嘿，摸头顶好舒服～", "再轻一点摸头也可以哦。", "唔……头发要被揉乱啦～"],
+    "belly": ["痒、痒死了啦！别戳肚子！", "唔哇！那里很怕痒的！", "哈哈别闹，肚子不是按着玩的！"],
+    "body": ["喂，摸哪儿呢？", "别乱戳，轻一点呀。"],
     "anger": ["我火气上来了啊。", "你最好现在停手。"],
     "pat": ["唔……再摸一下。", "摸头可以，给钱就免了。"],
-    "drag": ["放我下来！我恐高！", "救命，有人拎纸片人啦！"],
+    "drag": ["放我下来！我恐高！", "救命，有人拎起桌宠啦！"],
     "drop": ["哎哟！", "地板好硬。"],
     "feed": ["谢谢，真香。", "这顿可以。"],
     "spit": ["呸，这不能吃！", "你管这叫饭？"],
@@ -117,9 +113,52 @@ DEFAULT_LINES: dict[str, list[str]] = {
     "hungry": ["肚子饿了，投喂一下？", "我听见你抽屉里的零食了。"],
     "study": ["陪你学一会儿。"],
     "study_end": ["学完了，奖励呢？"],
+    "pomodoro_start": [
+        "番茄钟启动！这轮一起专心搞定它～",
+        "进入专注模式，我拿书安静陪着你！",
+    ],
+    "pomodoro_mid": [
+        "进度过半啦，保持节奏，你超棒的！",
+        "加油加油，再坚持一下就能休息啦～",
+    ],
+    "pomodoro_done": [
+        "番茄钟完成！撒花庆祝，快伸个懒腰休息吧！",
+        "太厉害啦！本轮专注达成，奖励自己喝口水～",
+    ],
+    "social_greet": [
+        "嗨，{other}！今天也在陪主人吗？",
+        "哟 {other}，好巧呀，过来打个招呼～",
+        "{other}！今天气色不错嘛，一起加油呀！",
+    ],
+    "social_reply": [
+        "嘿嘿 {other}，我刚也想叫你呢！",
+        "{other} 别偷懒啦，快一起陪主人干活～",
+        "收到 {other} 的暗号！今天也要元气满满！",
+    ],
     "pat_all": ["排队排队，一个一个来。"],
     "welcome_hint": ["右键可以打开菜单；右下角托盘能召唤其他同学哦。"],
 }
+
+
+def _safe_child_path(folder: Path, rel: Any) -> Path | None:
+    """Resolve ``folder / rel`` while enforcing that it stays strictly inside ``folder``."""
+
+    if not isinstance(rel, str):
+        return None
+    cleaned = rel.strip()
+    if not cleaned or "\x00" in cleaned:
+        return None
+    if Path(cleaned).is_absolute():
+        return None
+    try:
+        base = folder.resolve()
+        candidate = (folder / cleaned).resolve()
+    except OSError:
+        return None
+    if not candidate.is_relative_to(base):
+        log.warning("拦截越界相对路径：%s (目录：%s)", cleaned, folder.name)
+        return None
+    return candidate
 
 
 def _as_float(value: Any, fallback: float) -> float:
@@ -194,25 +233,17 @@ class CharacterConfig:
     head_rect: tuple[float, float, float, float] = DEFAULT_HEAD_RECT
     body_rect: tuple[float, float, float, float] = DEFAULT_BODY_RECT
     mouth: tuple[float, float] = DEFAULT_MOUTH
-    #: Named attachment points used by wardrobe, food and props.  Values are
-    #: normalised to the design canvas; see :mod:`petapp.sockets`.
+    #: Named attachment points used by wardrobe, food and props.
     mount_points: dict[str, MountPoint] = field(default_factory=dict)
     layer_files: dict[str, str] = field(default_factory=dict)
-    #: Discovered dedicated pose textures (idle / sit / walk_left / walk_right
-    #: / drag).  Missing entries fall back to the normal body sprite.
+    #: Discovered dedicated pose textures (idle / sit / walk_left / walk_right / drag).
     poses: dict[str, Path] = field(default_factory=dict)
-    #: Packager metadata for imported tall/photo characters.  The head art is
-    #: already baked at this scale, so runtime painting only reads it for
-    #: diagnostics.
     big_head: bool = False
     head_scale: float = 1.0
     skeleton_file: Path | None = None
     skeleton: dict[str, Any] = field(default_factory=dict)
     avatar_path: Path | None = None
     cutout_method: str = ""
-    #: Lock the face to the untouched ``head.png`` (no blink/angry/sleep
-    #: expression swaps).  Set by characters whose expression heads were
-    #: auto-derived rather than hand-drawn.
     face_static: bool = False
     expressions: dict[str, Path] = field(default_factory=dict)
     lines: dict[str, list[str]] = field(default_factory=lambda: _normalise_lines({}))
@@ -254,12 +285,7 @@ class CharacterConfig:
         return not self.is_system
 
     def mount_point(self, name: str) -> MountPoint:
-        """Return a named socket, falling back to a usable head anchor.
-
-        Accessories may only target ``head_top`` / ``face`` / ``hand``; a typo
-        or a legacy ``torso`` request must never resurrect the old clothing
-        overlay, so it resolves to the closest real socket instead.
-        """
+        """Return a named socket, falling back to a usable head anchor."""
 
         requested = str(name or "").strip()
         point = self.mount_points.get(requested)
@@ -272,9 +298,10 @@ class CharacterConfig:
         return MountPoint(key, 0.5, 0.5, 0.25)
 
     def pick_line(self, kind: str, fallback: str = "idle", rng: random.Random | None = None) -> str:
-        rng = rng or random
         choices = self.lines.get(kind) or self.lines.get(fallback) or DEFAULT_LINES["idle"]
-        return rng.choice(choices)
+        if rng is not None:
+            return rng.choice(choices)
+        return random.choice(choices)
 
     def has_line(self, kind: str) -> bool:
         return bool(self.lines.get(kind))
@@ -288,16 +315,11 @@ class CharacterConfig:
         rel = self.layer_files.get(role)
         if not rel:
             return None
-        path = self.folder / rel
-        return path if path.exists() else None
+        path = _safe_child_path(self.folder, rel)
+        return path if path is not None and path.is_file() else None
 
     def pose_path(self, pose: str) -> Path | None:
-        """Body texture for one pose, falling back to ``body.png``.
-
-        A folder with only ``body.png`` therefore serves every pose with the
-        same default sprite; adding ``sit.png`` / ``walk.png`` / ``drag.png``
-        automatically lights up the corresponding pose.
-        """
+        """Body texture for one pose, falling back to ``body.png``."""
 
         key = POSE_ALIASES.get(str(pose or "").strip().lower(), str(pose or "").strip().lower())
         if key in self.poses:
@@ -348,16 +370,12 @@ class WardrobeItem:
     file: Path
     z: int
     description: str = ""
-    #: Socket name plus its scaling/offset metadata.  The PNG itself is a
-    #: standalone sprite; it is never a pre-aligned full-canvas overlay.
     mount: str = "head_top"
     fit: float = 1.0
     offset: tuple[float, float] = (0.0, 0.0)
 
     @property
     def is_accessory(self) -> bool:
-        """Only the three small sockets are valid wardrobe slots."""
-
         if self.mount not in ACCESSORY_SLOTS:
             return False
         return normalise_slot(self.slot or self.mount) == self.mount
@@ -393,7 +411,6 @@ class Catalog:
     foods: dict[str, FoodItem] = field(default_factory=dict)
     props: dict[str, PropItem] = field(default_factory=dict)
     book_file: Path | None = None
-    #: Small ambient sprite used by the window (sweat drop while held).
     sweat_file: Path | None = None
 
     @classmethod
@@ -410,16 +427,13 @@ class Catalog:
             if not isinstance(raw, dict):
                 continue
             item_id = str(raw.get("id", "")).strip()
-            path = items_dir / str(raw.get("file", ""))
-            if not item_id or not path.is_file():
+            path = _safe_child_path(items_dir, raw.get("file", ""))
+            if not item_id or path is None or not path.is_file():
                 log.warning("跳过无效衣物素材：%s", raw)
                 continue
             slot = normalise_slot(raw.get("slot"))
             mount = normalise_slot(raw.get("mount", slot), slot)
             if not mount:
-                # Legacy outfit / torso entries are skipped, not drawn.  This
-                # is what keeps a stale catalogue from painting a rectangle
-                # over a character with a non-standard silhouette.
                 log.warning("跳过不支持的装扮插槽：%s", raw)
                 continue
             result.items[item_id] = WardrobeItem(
@@ -438,8 +452,8 @@ class Catalog:
             if not isinstance(raw, dict):
                 continue
             food_id = str(raw.get("id", "")).strip()
-            path = items_dir / str(raw.get("file", ""))
-            if not food_id or not path.is_file():
+            path = _safe_child_path(items_dir, raw.get("file", ""))
+            if not food_id or path is None or not path.is_file():
                 log.warning("跳过无效食物素材：%s", raw)
                 continue
             food_mount = str(raw.get("mount", DEFAULT_FOOD_MOUNT)).strip()
@@ -453,8 +467,6 @@ class Catalog:
                 energy=_as_float(raw.get("energy"), 3),
                 anger=_as_float(raw.get("anger"), 0),
                 description=str(raw.get("description", "")),
-                # Food is always eaten at the mouth socket; never a torso
-                # overlay.  Unknown values fall back instead of drifting.
                 mount=food_mount,
                 fit=clamp(_as_float(raw.get("fit"), 1.0), 0.02, 4.0),
                 offset=normalise_offset(raw.get("offset"), (0.0, 0.0)),
@@ -464,13 +476,12 @@ class Catalog:
             for prop_id, raw in props.items():
                 if not isinstance(prop_id, str):
                     continue
-                # Accept the old ``"book": "book.png"`` shorthand as well.
                 if isinstance(raw, str):
                     raw = {"file": raw}
                 if not isinstance(raw, dict):
                     continue
-                path = items_dir / str(raw.get("file", f"{prop_id}.png"))
-                if not path.is_file():
+                path = _safe_child_path(items_dir, raw.get("file", f"{prop_id}.png"))
+                if path is None or not path.is_file():
                     log.warning("跳过无效道具素材：%s", raw)
                     continue
                 prop_mount = str(raw.get("mount", DEFAULT_PROP_MOUNT)).strip()
@@ -510,43 +521,35 @@ def _discover_expressions(folder: Path, raw: dict[str, Any]) -> dict[str, Path]:
     configured = raw.get("expressions", {})
     if isinstance(configured, dict):
         for name, rel in configured.items():
-            if not isinstance(rel, str):
-                continue
-            path = folder / rel
-            if path.is_file():
+            path = _safe_child_path(folder, rel)
+            if path is not None and path.is_file():
                 result[str(name)] = path
     heads_dir = folder / "heads"
     if heads_dir.is_dir():
         for path in sorted(heads_dir.glob("*.png")):
-            result.setdefault(path.stem, path)
+            safe = _safe_child_path(folder, f"heads/{path.name}")
+            if safe is not None and safe.is_file():
+                result.setdefault(path.stem, safe)
     if "normal" not in result:
-        fallback = folder / "head.png"
-        if fallback.is_file():
+        fallback = _safe_child_path(folder, "head.png")
+        if fallback is not None and fallback.is_file():
             result["normal"] = fallback
     return result
 
 
 def _discover_parts(folder: Path, raw: dict[str, Any]) -> dict[str, Path]:
-    """Find the optional articulated layers.
-
-    Layered art wins over the classic body sprite only when all five parts are
-    present.  Both explicit ``parts`` entries and the conventional
-    ``parts/<name>.png`` files are accepted.
-    """
-
     configured = raw.get("parts", {})
     if not isinstance(configured, dict):
         configured = {}
     result: dict[str, Path] = {}
     for name in RIG_PART_NAMES:
         rel = configured.get(name)
-        if isinstance(rel, str) and rel.strip():
-            path = folder / rel
-            if path.is_file():
-                result[name] = path
+        path = _safe_child_path(folder, rel)
+        if path is not None and path.is_file():
+            result[name] = path
         if name not in result:
-            automatic = folder / "parts" / f"{name}.png"
-            if automatic.is_file():
+            automatic = _safe_child_path(folder, f"parts/{name}.png")
+            if automatic is not None and automatic.is_file():
                 result[name] = automatic
     return result
 
@@ -556,27 +559,17 @@ def _discover_poses(
     raw: dict[str, Any],
     layer_files: Mapping[str, str],
 ) -> dict[str, Path]:
-    """Find optional pose body textures.
-
-    Resolution order: explicit ``poses`` entries, conventional files
-    (``sit.png``, ``walk.png``, ``walk_left.png`` ……), then the legacy
-    ``layers.walk`` / ``layers.dangle`` entries.  A path equal to the normal
-    body is treated as a fallback, so later-added conventional files can still
-    override it.  Missing poses are simply absent from the returned mapping and
-    :meth:`CharacterConfig.pose_path` falls back to ``body.png``.
-    """
-
-    body_path = folder / layer_files.get("body", "body.png")
+    body_path = _safe_child_path(folder, layer_files.get("body", "body.png")) or (folder / "body.png")
     result: dict[str, Path] = {}
 
     configured = raw.get("poses")
     if isinstance(configured, Mapping):
         for name, relative in configured.items():
             key = POSE_ALIASES.get(str(name).strip().lower(), str(name).strip().lower())
-            if key not in POSE_NAMES or not isinstance(relative, str):
+            if key not in POSE_NAMES:
                 continue
-            path = folder / relative
-            if path.is_file():
+            path = _safe_child_path(folder, relative)
+            if path is not None and path.is_file():
                 result[key] = path
 
     conventional = {
@@ -586,8 +579,8 @@ def _discover_poses(
         "walk_right": ("walk_right.png", "walk.png"),
         "drag": ("drag.png", "dangle.png"),
     }
-    legacy_walk = folder / layer_files.get("walk", "body.png")
-    legacy_dangle = folder / layer_files.get("dangle", "body.png")
+    legacy_walk = _safe_child_path(folder, layer_files.get("walk", "body.png")) or body_path
+    legacy_dangle = _safe_child_path(folder, layer_files.get("dangle", "body.png")) or body_path
     for key, candidates in conventional.items():
         current = result.get(key)
         overridable = {body_path.resolve()}
@@ -598,8 +591,8 @@ def _discover_poses(
         if current is not None and current.resolve() not in overridable:
             continue
         for relative in candidates:
-            path = folder / relative
-            if path.is_file():
+            path = _safe_child_path(folder, relative)
+            if path is not None and path.is_file():
                 result[key] = path
                 break
 
@@ -609,9 +602,6 @@ def _discover_poses(
     if legacy_dangle.is_file() and legacy_dangle.resolve() != body_path.resolve():
         result.setdefault("drag", legacy_dangle)
 
-    # Every pose stays addressable even when it falls back to body.png.  This
-    # keeps ``config.poses`` introspectable while has_dedicated_pose() still
-    # distinguishes a real pose texture from the shared default.
     for key in POSE_NAMES:
         result.setdefault(key, body_path)
     return result
@@ -636,8 +626,9 @@ def load_character(folder: Path) -> CharacterConfig:
         raise FileNotFoundError(f"缺少 {config_file}")
     raw = _read_json(config_file)
     name = str(raw.get("name", folder.name)).strip() or folder.name
-    slug = str(raw.get("slug", folder.name)).strip() or folder.name
-    slug = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff-]+", "_", slug)
+    # Always derive the authoritative slug from the directory name so a third-party
+    # config.json can never spoof a protected system slug (e.g. "xiaoman") or collide.
+    slug = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff-]+", "_", folder.name).strip("_") or "character"
     accent = str(raw.get("accent", DEFAULT_ACCENT))
     if not re.fullmatch(r"#[0-9A-Fa-f]{6}", accent):
         accent = DEFAULT_ACCENT
@@ -655,9 +646,8 @@ def load_character(folder: Path) -> CharacterConfig:
         "walk": str(layers_raw.get("walk", layers_raw.get("body", "body.png"))),
         "dangle": str(layers_raw.get("dangle", layers_raw.get("body", "body.png"))),
     }
-    body_path = folder / layer_files["body"]
-    if not body_path.is_file():
-        # Permissive fallback: use any PNG big enough to be a body sprite.
+    body_path = _safe_child_path(folder, layer_files["body"])
+    if body_path is None or not body_path.is_file():
         candidates = [p for p in folder.glob("*.png") if p.name not in {"icon.png"}]
         if not candidates:
             raise ValueError(f"{folder.name}：找不到身体图层 body.png")
@@ -674,23 +664,21 @@ def load_character(folder: Path) -> CharacterConfig:
     skeleton_file: Path | None = None
     skeleton: dict[str, Any] = {}
     skeleton_rel = raw.get("skeleton", "skeleton.json")
-    if isinstance(skeleton_rel, str):
-        candidate = folder / skeleton_rel
-        if candidate.is_file():
-            try:
-                loaded = _read_json(candidate)
-                if isinstance(loaded, dict):
-                    skeleton_file = candidate
-                    skeleton = loaded
-            except Exception as exc:
-                log.warning("%s：骨骼网格配置无法读取：%s", folder.name, exc)
+    candidate = _safe_child_path(folder, skeleton_rel)
+    if candidate is not None and candidate.is_file():
+        try:
+            loaded = _read_json(candidate)
+            if isinstance(loaded, dict):
+                skeleton_file = candidate
+                skeleton = loaded
+        except Exception as exc:
+            log.warning("%s：骨骼网格配置无法读取：%s", folder.name, exc)
 
     avatar_path: Path | None = None
     avatar_rel = raw.get("avatar", "avatar.png")
-    if isinstance(avatar_rel, str):
-        candidate = folder / avatar_rel
-        if candidate.is_file():
-            avatar_path = candidate
+    avatar_candidate = _safe_child_path(folder, avatar_rel)
+    if avatar_candidate is not None and avatar_candidate.is_file():
+        avatar_path = avatar_candidate
     cutout_method = str(raw.get("cutout", "") or "")
 
     starting_accessories_raw = raw.get("starting_accessories", [])
@@ -698,8 +686,6 @@ def load_character(folder: Path) -> CharacterConfig:
         starting_accessories_raw = [starting_accessories_raw]
     starting_accessories = tuple(str(v) for v in starting_accessories_raw if isinstance(v, str))
     if not (folder / "costumes").is_dir():
-        # A single-image/custom character without a costume pack must never
-        # inherit catalogue wigs/shades from a stale config.
         starting_accessories = ()
 
     head_rect = _as_rect(raw.get("head_rect"), DEFAULT_HEAD_RECT)
@@ -717,15 +703,13 @@ def load_character(folder: Path) -> CharacterConfig:
         "坐姿",
         "坐姿趴桌",
     }
-    system = _as_bool(
-        raw.get("system", raw.get("builtin", raw.get("protected", False))),
-        False,
-    ) or slug in SYSTEM_CHARACTER_SLUGS
+    # Only the four bundled initial directory slugs are locked system characters.
+    system = slug in SYSTEM_CHARACTER_SLUGS
 
     return CharacterConfig(
         slug=slug,
         name=name,
-        subtitle=str(raw.get("subtitle", "宿舍在逃纸片人")),
+        subtitle=str(raw.get("subtitle", "桌面伙伴")),
         folder=folder,
         order=_as_float(raw.get("order"), 0.0),
         scale=max(0.5, min(1.35, _as_float(raw.get("scale"), 0.86))),
@@ -780,18 +764,30 @@ def load_characters(characters_dir: Path) -> list[CharacterConfig]:
 # global preferences
 # ---------------------------------------------------------------------------
 
+_SECRET_FIELDS = ("tripo_api_key", "hf_token", "image_api_key")
+
 
 @dataclass
 class Settings:
     sound_enabled: bool = True
-    mischief_enabled: bool = True
+    #: Optional neural/local TTS voice synthesis for bubbles + audio lip-sync.
+    tts_enabled: bool = False
+    tts_rate: int = 1
+    tts_voice: str = "auto"
+    #: Multi-pet desktop social encounters when two pets meet nearby.
+    social_enabled: bool = True
+    #: Daily Pomodoro completion tracker.
+    pomodoro_count: int = 0
+    pomodoro_date: str = ""
+    #: Opt-in desktop mischief (fullscreen rage overlay, sticky notes, mouse pull).
+    mischief_enabled: bool = False
     auto_watch: bool = True
-    max_pets: int = 4
+    max_pets: int = 2
     last_character: str = ""
     first_run: bool = True
     # Per-character display scale chosen in the settings panel.
     scales: dict[str, float] = field(default_factory=dict)
-    # Cloud AI 3D & Image recreation API settings (stored locally only).
+    # Optional cloud AI 3D & Image recreation API settings (DPAPI-protected on Windows).
     tripo_api_key: str = ""
     hf_token: str = ""
     image_api_base: str = "https://api.siliconflow.cn/v1"
@@ -803,6 +799,24 @@ class Settings:
         if value is None:
             return DEFAULT_SCALE
         return max(MIN_SCALE, min(MAX_SCALE, float(value)))
+
+    def record_pomodoro_completion(self, today: str | None = None) -> int:
+        """Increment today's completed Pomodoro counter and return the updated tally."""
+
+        from datetime import date
+
+        day = today or date.today().isoformat()
+        if self.pomodoro_date != day:
+            self.pomodoro_date = day
+            self.pomodoro_count = 0
+        self.pomodoro_count += 1
+        return self.pomodoro_count
+
+    def today_pomodoro_count(self, today: str | None = None) -> int:
+        from datetime import date
+
+        day = today or date.today().isoformat()
+        return self.pomodoro_count if self.pomodoro_date == day else 0
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -816,22 +830,41 @@ class Settings:
         settings = cls()
         for field_name in (
             "sound_enabled",
+            "tts_enabled",
+            "social_enabled",
             "mischief_enabled",
             "auto_watch",
             "first_run",
         ):
             if field_name in raw:
                 setattr(settings, field_name, bool(raw[field_name]))
+        if "tts_rate" in raw:
+            try:
+                settings.tts_rate = max(-4, min(4, int(raw["tts_rate"])))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw.get("tts_voice"), str) and raw["tts_voice"].strip():
+            settings.tts_voice = raw["tts_voice"].strip()
+        if "pomodoro_count" in raw:
+            try:
+                settings.pomodoro_count = max(0, int(raw["pomodoro_count"]))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw.get("pomodoro_date"), str):
+            settings.pomodoro_date = raw["pomodoro_date"]
         if "max_pets" in raw:
             try:
-                settings.max_pets = max(1, min(6, int(raw["max_pets"])))
+                settings.max_pets = max(1, min(MAX_PETS_LIMIT, int(raw["max_pets"])))
             except (TypeError, ValueError):
                 pass
         if isinstance(raw.get("last_character"), str):
             settings.last_character = raw["last_character"]
-        for str_field in ("tripo_api_key", "hf_token", "image_api_base", "image_api_key", "image_api_model"):
+        for str_field in ("image_api_base", "image_api_model"):
             if isinstance(raw.get(str_field), str):
                 setattr(settings, str_field, raw[str_field])
+        for secret_field in _SECRET_FIELDS:
+            if isinstance(raw.get(secret_field), str):
+                setattr(settings, secret_field, net.unprotect_secret(raw[secret_field]))
         scales_raw = raw.get("scales")
         if isinstance(scales_raw, dict):
             for slug, value in scales_raw.items():
@@ -847,6 +880,8 @@ class Settings:
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(self)
+        for secret_field in _SECRET_FIELDS:
+            payload[secret_field] = net.protect_secret(str(payload.get(secret_field, "")))
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)

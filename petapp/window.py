@@ -4,26 +4,20 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import random
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from PyQt6.QtCore import QFileInfo, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QFileInfo, QPoint, QPointF, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QCursor,
     QDragEnterEvent,
     QDropEvent,
-    QFont,
-    QFontMetricsF,
     QGuiApplication,
     QMouseEvent,
     QPainter,
-    QPainterPath,
-    QPen,
     QPixmap,
     QWheelEvent,
 )
@@ -44,60 +38,46 @@ from .config import (
 from .engine import ROAM_SPEED, AutonomousEngine, WanderDecision
 from .model import Activity, Expression, PetModel
 from .motion import BounceHop, ClickCombo, HopSample, TapBounce
+from .overlays import (
+    BUBBLE_FADE,
+    BUBBLE_HOLD,
+    MAX_PARTICLES,
+    Bubble,
+    OverlayPainter,
+    Particle,
+)
+from .physics import find_window_perch, physical_rect_to_logical, screen_rect_for_point
+from .renderer import (
+    PetRenderer,
+    Qt2DRenderer,
+    Web3DRenderer,
+    compute_3d_viewport_padding,
+    create_renderer,
+)
 from .rig import RagdollRig, RigPose
-from .theme import emoji_font, font
-from .web3d_view import Web3DPetView, character_has_3d, web3d_supported
+from .web3d_view import Web3DPetView
 
 log = logging.getLogger(__name__)
 
 FOOT_GAP = 2.0
-MAX_PARTICLES = 80
-
-# Speech bubble timing.  A comic bubble stays fully readable for
-# ``BUBBLE_HOLD`` seconds and then fades out over ``BUBBLE_FADE`` seconds.
-BUBBLE_HOLD = 2.5
-BUBBLE_FADE = 0.4
 
 # Anger is grouped into bands; crossing into a new one deserves a comment.
 ANGER_BANDS = 4.0
 
-
-@dataclass
-class Bubble:
-    text: str
-    born: float
-    hold_until: float
-    expires: float
-    priority: int = 1
-    voice: str = ""
-
-    def alpha(self, now: float) -> float:
-        if now <= self.hold_until:
-            return 1.0
-        remaining = self.expires - now
-        if remaining <= 0:
-            return 0.0
-        return max(0.0, min(1.0, remaining / BUBBLE_FADE))
-
-
-@dataclass
-class Particle:
-    kind: str
-    x: float
-    y: float
-    vx: float
-    vy: float
-    life: float
-    max_life: float
-    size: float
-    colour: QColor
-    gravity: float = 0.0
-    text: str = ""
-    phase: float = 0.0
+__all__ = [
+    "BUBBLE_FADE",
+    "BUBBLE_HOLD",
+    "Bubble",
+    "MAX_PARTICLES",
+    "MAX_SCALE",
+    "MIN_SCALE",
+    "Particle",
+    "PetWindow",
+]
 
 
 class PetWindow(QWidget):
-    """One independently living paper classmate."""
+    """One independently living desktop classmate."""
 
     activated = pyqtSignal(object)
     closed = pyqtSignal(object)
@@ -117,6 +97,7 @@ class PetWindow(QWidget):
         hint: bool = False,
         drop_in: bool = True,
         scale: float | None = None,
+        keep_y: bool = False,
     ) -> None:
         super().__init__(
             None,
@@ -135,7 +116,6 @@ class PetWindow(QWidget):
         self.audio: SoundPlayer | None = getattr(manager, "audio", None)
         self.model = PetModel(config, random.Random())
         self._rng = random.Random()
-        # Pure-Python main behaviour timer: 8–15 s between autonomous choices.
         self._autonomy = AutonomousEngine(self._rng)
         self._rig = RagdollRig(
             config.order + config.scale,
@@ -143,6 +123,8 @@ class PetWindow(QWidget):
             canvas=config.canvas,
         )
         self._rig_pose: RigPose = self._rig.pose
+        self._rig_active_until = 0.0
+        self._overlays = OverlayPainter()
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
@@ -168,8 +150,10 @@ class PetWindow(QWidget):
         self._pet_h = max(1, round(self._ch * self._scale))
         self._side = 26
         self._top_space = 124
+        self._bottom_space = 5
+        self._view_pad: tuple[int, int, int] = (0, 0, 0)
         self._paint_w = self._pet_w + self._side * 2
-        self._paint_h = self._pet_h + self._top_space + 5
+        self._paint_h = self._pet_h + self._top_space + self._bottom_space
         self.setFixedSize(self._paint_w, self._paint_h)
 
         now = time.monotonic()
@@ -193,7 +177,6 @@ class PetWindow(QWidget):
         self._hop_scale_y = 1.0
         self._next_decision = now + self._autonomy.next_delay()
         self._sit_until = 0.0
-        # Small in-place "doodle" used while standing idle.
         self._idle_tilt_angle = 0.0
         self._idle_tilt_until = 0.0
         self._next_chatter = now + self._rng.uniform(28.0, 50.0)
@@ -226,7 +209,12 @@ class PetWindow(QWidget):
         self._food_pixmap: QPixmap | None = None
         self._food_item: FoodItem | None = None
         self._crumbing_done = False
+        self._study_started = 0.0
         self._study_end = 0.0
+        self._study_total = 0.0
+        self._study_is_pomodoro = False
+        self._study_mid_cheered = False
+        self._last_pomodoro_sec = -1
         self._sleep_started = 0.0
         self._next_zzz = 0.0
         self._rage_started = 0.0
@@ -254,8 +242,6 @@ class PetWindow(QWidget):
         self._drag_offset = QPointF()
         self._dragging = False
         self._drag_samples: list[tuple[float, QPointF]] = []
-        # Smoothed pointer velocity, used by the ragdoll instead of the raw
-        # screen position delta (mouse events arrive in bursts).
         self._pointer_vx = 0.0
         self._pointer_vy = 0.0
         self._last_pointer_pos = QPointF()
@@ -271,36 +257,31 @@ class PetWindow(QWidget):
         self._closing_silently = False
         self._last_bubble_line = ""
         self._anger_band = int(self.model.anger // (100.0 / ANGER_BANDS))
-        # Ambient "held" sweat drop.  It lives outside the face texture; the
-        # original head.png is never painted over.
         self._sweat_alpha = 0.0
         self._sweat_target = 0.0
         self._sweat_visible = False
-        # Optional external Godot renderer (engine/bridge.py).  None keeps the
-        # normal PyQt render path; no Godot executable is required.
-        self._godot_bridge: Any | None = None
-        # Embedded Three.js + VRM / Chibi3D renderer (transparent QWebEngineView).
-        self._web3d: Web3DPetView | None = None
         self._pat_glow: float = 0.0
-        if web3d_supported() and character_has_3d(config.folder):
-            try:
-                self._web3d = Web3DPetView(config.folder, self)
-                self._web3d.setGeometry(self._side, self._top_space, self._pet_w, self._pet_h)
-                self._web3d.show()
-            except Exception as exc:
-                log.warning("3D 渲染视图初始化失败，回退 2D 渲染: %s", exc)
-                self._web3d = None
+        self._interaction_zone: str = ""
+        self._interaction_pulse: float = 0.0
+        self._interaction_side: int = 1
+        self._had_qt_overlay = False
+        self._last_cursor_shape: Qt.CursorShape | None = None
 
-        # Wardrobe is accessory-only now: head_top / face / hand.  There is no
-        # torso/outfit overlay that could land as a stray rectangle on art
-        # whose silhouette is not the standard paper-doll shape.
+        self._renderer: PetRenderer = create_renderer(
+            config.folder, self, self._side, self._top_space, self._pet_w, self._pet_h
+        )
+        if self._renderer.web3d_view is not None:
+            self._renderer.web3d_view.render_failed.connect(self._fallback_to_2d_renderer)
+        self._apply_layout_metrics()
+
         self._accessories: tuple[str, ...] = (
             self._normalise_accessories(config.starting_accessories[::1])
             if config.has_costumes
             else ()
         )
 
-        # place at the requested spot, otherwise on the primary work area
+        # Resolve target monitor BEFORE clamping so secondary-monitor positions
+        # are never pulled back onto the primary display.
         if position is None:
             screen = QGuiApplication.primaryScreen()
             available = screen.availableGeometry() if screen else QRect(0, 0, 1200, 800)
@@ -311,12 +292,17 @@ class PetWindow(QWidget):
             y = position.y()
         self._x = float(x)
         self._y = float(y)
+        self.move(round(self._x), round(self._y))
         self._snap_x()
+        target_rect = self._current_screen_rect()
         ground = self._ground_window_y()
         if drop_in:
             self._y = ground - 155.0
             self._vy = 0.0
             self._set_mode(Activity.FALL.value)
+        elif keep_y and position is not None:
+            self._y = max(float(target_rect.top() - 70), min(ground, float(y)))
+            self._set_mode(Activity.IDLE.value)
         else:
             self._y = ground
             self._set_mode(Activity.IDLE.value)
@@ -329,11 +315,21 @@ class PetWindow(QWidget):
         self._click_timer.setInterval(42)
         self._click_timer.timeout.connect(self._poll_click_through)
         self._started = False
-        QTimer.singleShot(0, self._maybe_auto_godot)
 
     # ------------------------------------------------------------------
     # basic properties
     # ------------------------------------------------------------------
+    @property
+    def _web3d(self) -> Web3DPetView | None:
+        return self._renderer.web3d_view
+
+    @_web3d.setter
+    def _web3d(self, view: Web3DPetView | None) -> None:
+        if view is None:
+            self._renderer = Qt2DRenderer()
+        else:
+            self._renderer = Web3DRenderer(view)
+
     @property
     def display_name(self) -> str:
         return self.config.name
@@ -390,6 +386,7 @@ class PetWindow(QWidget):
         self._last_tick = time.monotonic()
         self._ticker.start()
         self._click_timer.start()
+        self._renderer.set_paused(False)
         QTimer.singleShot(0, self._configure_native_window)
         if self._greet_due is None and not self._greeted:
             self._greet_due = time.monotonic() + 0.7
@@ -398,6 +395,7 @@ class PetWindow(QWidget):
     def hideEvent(self, event) -> None:  # noqa: N802, ANN001
         self._ticker.stop()
         self._click_timer.stop()
+        self._renderer.set_paused(True)
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802, ANN001
@@ -411,18 +409,7 @@ class PetWindow(QWidget):
 
     def dispose(self) -> None:
         self._closing_silently = True
-        if self._godot_bridge is not None:
-            try:
-                self._godot_bridge.stop()
-            except Exception:
-                log.debug("Godot renderer shutdown failed", exc_info=True)
-            self._godot_bridge = None
-        if self._web3d is not None:
-            try:
-                self._web3d.dispose()
-            except Exception:
-                log.debug("Web3D renderer shutdown failed", exc_info=True)
-            self._web3d = None
+        self._renderer.dispose()
         self._ticker.stop()
         self._click_timer.stop()
         self.hide()
@@ -447,14 +434,11 @@ class PetWindow(QWidget):
     # geometry helpers
     # ------------------------------------------------------------------
     def _current_screen_rect(self) -> QRect:
-        center = QPoint(self.x() + self.width() // 2, self.y() + self.height() // 2)
-        screen = QGuiApplication.screenAt(center)
-        if screen is None:
-            feet = QPoint(self.x() + self.width() // 2, self.y() + self.height() - 30)
-            screen = QGuiApplication.screenAt(feet)
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
-        return screen.availableGeometry() if screen else QRect(0, 0, 1200, 800)
+        base_x = round(self._x)
+        base_y = round(self._y)
+        center = QPoint(base_x + self._paint_w // 2, base_y + self._top_space + self._pet_h // 2)
+        feet = QPoint(base_x + self._paint_w // 2, base_y + self._top_space + self._pet_h - 30)
+        return screen_rect_for_point(center, fallback_point=feet)
 
     def _ground_window_y(self) -> float:
         return float(self._current_screen_rect().bottom() - FOOT_GAP - (self._top_space + self._pet_h))
@@ -475,24 +459,25 @@ class PetWindow(QWidget):
                 hwnds.add(h)
         return hwnds
 
-    def _find_window_perch(self, feet_x: float, prev_feet_y: float, curr_feet_y: float, *, tolerance: float = 28.0) -> tuple[int, float, float] | None:
+    def _find_window_perch(
+        self,
+        feet_x: float,
+        prev_feet_y: float,
+        curr_feet_y: float,
+        *,
+        tolerance: float = 28.0,
+    ) -> tuple[int, float, float] | None:
         """Check if the pet's feet can land on any visible app window's top edge."""
         if not self._perch_enabled():
             return None
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        screen_rect = self._current_screen_rect()
-        for hwnd, pl, pt, pr, _pb in win32.visible_window_perches(self._pet_own_hwnds()):
-            wl, wt, wr = pl / dpr, pt / dpr, pr / dpr
-            # Ignore maximized windows flush with the very top of the screen
-            if wt <= screen_rect.top() + 36:
-                continue
-            if not (wl + 24 <= feet_x <= wr - 24):
-                continue
-            crossed = prev_feet_y <= wt + 10 and curr_feet_y >= wt - 6
-            near = abs(curr_feet_y - wt) <= tolerance
-            if crossed or near:
-                return (hwnd, wl, wt)
-        return None
+        return find_window_perch(
+            feet_x,
+            prev_feet_y,
+            curr_feet_y,
+            exclude_hwnds=self._pet_own_hwnds(),
+            fallback_dpr=max(1.0, float(self.devicePixelRatioF())),
+            tolerance=tolerance,
+        )
 
     def _sync_perch_position(self) -> bool:
         """Keep the pet seated cleanly on its perched app window. Returns False if lost."""
@@ -502,18 +487,22 @@ class PetWindow(QWidget):
         if rect is None:
             self._perch_hwnd = 0
             return False
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        wl, wt, wr, _wb = rect[0] / dpr, rect[1] / dpr, rect[2] / dpr, rect[3] / dpr
-        screen_rect = self._current_screen_rect()
+        wl, wt, wr, _wb, screen_rect = physical_rect_to_logical(
+            self._perch_hwnd,
+            rect,
+            fallback_dpr=max(1.0, float(self.devicePixelRatioF())),
+        )
         if wt <= screen_rect.top() + 20 or wt >= screen_rect.bottom() - 20:
             self._perch_hwnd = 0
             return False
         clamped_offset = max(28.0, min(wr - wl - 28.0, self._perch_offset_x))
         feet_x = wl + clamped_offset
         self._x = feet_x - self._side - self._pet_w / 2.0
-        # Slight 14px overlap so seated legs hang naturally over the window's title bar!
+        # Slight 14px overlap so seated legs hang naturally over the window's title bar.
         self._y = wt - (self._top_space + self._pet_h) + 14.0
-        self.move(round(self._x), round(self._y))
+        nx, ny = round(self._x), round(self._y)
+        if nx != self.x() or ny != self.y():
+            self.move(nx, ny)
         return True
 
     def _body_edges(self, x: float | None = None) -> tuple[float, float]:
@@ -531,11 +520,12 @@ class PetWindow(QWidget):
             self._x -= right_edge - rect.right()
 
     def _clamp_drag_position(self, x: float, y: float) -> tuple[float, float]:
-        rect = self._current_screen_rect()
-        min_x = rect.left() - self.width() * 0.45
-        max_x = rect.right() - self.width() * 0.55
-        min_y = rect.top() - 70
-        max_y = rect.bottom() - 110
+        center = QPoint(round(x) + self._paint_w // 2, round(y) + self._top_space + self._pet_h // 2)
+        rect = screen_rect_for_point(center)
+        min_x = rect.left() - self._side - self._pet_w * 0.45
+        max_x = rect.right() - self._side - self._pet_w * 0.55
+        min_y = rect.top() - self._top_space + 54
+        max_y = rect.bottom() - self._top_space - max(40.0, self._pet_h * 0.45)
         return (max(min_x, min(max_x, x)), max(min_y, min(max_y, y)))
 
     def _at_floor(self, tolerance: float = 2.5) -> bool:
@@ -545,34 +535,93 @@ class PetWindow(QWidget):
         self._y = self._ground_window_y()
         self._vy = 0.0
         self._vx = 0.0
-        self.move(round(self._x), round(self._y))
+        nx, ny = round(self._x), round(self._y)
+        if nx != self.x() or ny != self.y():
+            self.move(nx, ny)
 
-    def set_scale(self, scale: float) -> None:
-        """Resize the whole pet, keeping its feet on the same spot."""
+    def _fallback_to_2d_renderer(self, reason: str = "") -> None:
+        """Recover cleanly to 2D QPainter if WebGL / QtWebEngine fails at runtime."""
 
-        scale = max(MIN_SCALE, min(MAX_SCALE, float(scale)))
-        if abs(scale - self._scale) < 0.001:
+        if not self._renderer.is_3d:
             return
-        feet_x = self._x + self._side + self._pet_w / 2
-        self._scale = scale
-        self._pet_w = max(1, round(self._cw * scale))
-        self._pet_h = max(1, round(self._ch * scale))
-        self._side = 26
-        self._top_space = 124
-        self._paint_w = self._pet_w + self._side * 2
-        self._paint_h = self._pet_h + self._top_space + 5
-        self.setFixedSize(self._paint_w, self._paint_h)
-        if self._web3d is not None:
-            self._web3d.setGeometry(self._side, self._top_space, self._pet_w, self._pet_h)
-        self._x = feet_x - self._pet_w / 2 - self._side
+        log.warning("3D 渲染运行时回退 2D (%s): %s", self.config.slug, reason)
+        feet_x = self._x + self._side + self._pet_w / 2.0
+        old_renderer = self._renderer
+        self._renderer = Qt2DRenderer()
+        old_renderer.dispose()
+        self._apply_layout_metrics()
+        self._x = feet_x - self._pet_w / 2.0 - self._side
         self._snap_x()
-        if self._mode not in {
+        if not self._perch_hwnd and self._mode not in {
             Activity.DRAG.value,
             Activity.FALL.value,
             Activity.CLIMB.value,
         }:
             self._y = self._ground_window_y()
         self.move(round(self._x), round(self._y))
+        self.update()
+
+    def _apply_layout_metrics(self) -> None:
+        """Size the window & renderer view, adding unclipped transparent headroom in 3D mode."""
+
+        self._pet_w = max(1, round(self._cw * self._scale))
+        self._pet_h = max(1, round(self._ch * self._scale))
+        if self._renderer.is_3d:
+            pad_x, pad_top, pad_bottom = compute_3d_viewport_padding(self._pet_w, self._pet_h)
+            self._side = pad_x
+            self._top_space = max(124, pad_top)
+            self._bottom_space = pad_bottom
+            self._view_pad = (pad_x, pad_top, pad_bottom)
+        else:
+            self._side = 26
+            self._top_space = 124
+            self._bottom_space = 5
+            self._view_pad = (0, 0, 0)
+        self._paint_w = self._pet_w + self._side * 2
+        self._paint_h = self._pet_h + self._top_space + self._bottom_space
+        self.setFixedSize(self._paint_w, self._paint_h)
+        if self._renderer.is_3d:
+            pad_x, pad_top, pad_bottom = self._view_pad
+            vx = self._side - pad_x
+            vy = self._top_space - pad_top
+            vw = self._pet_w + pad_x * 2
+            vh = self._pet_h + pad_top + pad_bottom
+            self._renderer.set_geometry(vx, vy, vw, vh)
+            self._renderer.set_viewport_padding(
+                pad_x / self._pet_w,
+                pad_top / self._pet_h,
+                pad_x / self._pet_w,
+                pad_bottom / self._pet_h,
+            )
+        else:
+            self._renderer.set_geometry(self._side, self._top_space, self._pet_w, self._pet_h)
+
+    def set_scale(self, scale: float) -> None:
+        """Resize the whole pet, keeping its feet on the same spot (or perched window)."""
+
+        scale = max(MIN_SCALE, min(MAX_SCALE, float(scale)))
+        if abs(scale - self._scale) < 0.001:
+            return
+        feet_x = self._x + self._side + self._pet_w / 2
+        self._scale = scale
+        self._overlays.invalidate()
+        self._apply_layout_metrics()
+        if self._perch_hwnd:
+            if not self._sync_perch_position():
+                self._x = feet_x - self._pet_w / 2 - self._side
+                self._snap_x()
+                self._y = self._ground_window_y()
+                self.move(round(self._x), round(self._y))
+        else:
+            self._x = feet_x - self._pet_w / 2 - self._side
+            self._snap_x()
+            if self._mode not in {
+                Activity.DRAG.value,
+                Activity.FALL.value,
+                Activity.CLIMB.value,
+            }:
+                self._y = self._ground_window_y()
+            self.move(round(self._x), round(self._y))
         self.update()
 
     # ------------------------------------------------------------------
@@ -588,12 +637,8 @@ class PetWindow(QWidget):
             self._perch_hwnd = 0
         self._mode_started = now
         self.model.set_activity(mode)
-        # 30 Hz is plenty: the held pose is a slow damped lean plus a ≤1.5 Hz
-        # float, not an 8 Hz pulse that would alias at this tick rate.
         ticker = getattr(self, "_ticker", None)
         if ticker is not None:
-            # The hop uses per-frame interpolation, so walk gets the 60 FPS
-            # grid while every other state stays at the efficient 30 FPS tick.
             ticker.setInterval(16 if mode == Activity.WALK.value else 33)
         if mode == Activity.IDLE.value:
             self._direction = self._rng.choice((-1, 1))
@@ -602,8 +647,6 @@ class PetWindow(QWidget):
             self._sit_until = 0.0
             self._reset_hop()
         elif mode == Activity.WALK.value:
-            # A roam segment is only 2–3 leisurely hops (30–45 px at 15 px per
-            # hop), then the pet goes back to an idle breathing pause.
             roam_steps = self._rng.randint(2, 3)
             self._walk_until = now + self._hop.total_time * roam_steps
             self._walk_speed = ROAM_SPEED
@@ -612,8 +655,9 @@ class PetWindow(QWidget):
         elif mode == Activity.SIT.value:
             self._sit_until = now + self._rng.uniform(10.0, 20.0)
             self._walk_speed = 0.0
-            self._snap_x()
-            self._set_grounded()
+            if not self._perch_hwnd:
+                self._snap_x()
+                self._set_grounded()
         elif mode == Activity.DRAG.value:
             self._start_sweat()
         elif mode == Activity.FALL.value:
@@ -621,12 +665,18 @@ class PetWindow(QWidget):
         elif mode == Activity.SLEEP.value:
             self._sleep_started = now
             self._next_zzz = now + 0.35
-            self._snap_x()
-            self._set_grounded()
+            if not self._perch_hwnd:
+                self._snap_x()
+                self._set_grounded()
         elif mode == Activity.EAT.value:
             self._eat_started = now
         elif mode == Activity.STUDY.value:
-            self._study_end = now + 30.0
+            if self._study_end <= now:
+                self._study_started = now
+                self._study_total = 30.0
+                self._study_end = now + 30.0
+                self._study_is_pomodoro = False
+                self._study_mid_cheered = False
         elif mode == Activity.RAGE.value:
             self._rage_started = now
         if mode != Activity.IDLE.value:
@@ -669,7 +719,7 @@ class PetWindow(QWidget):
         self._hop_cycle_started = time.monotonic()
 
     def _begin_hop(self, now: float) -> None:
-        """Start one charge → airborne → land cycle, clamped to screen edges."""
+        """Start one charge -> airborne -> land cycle, clamped to screen edges."""
 
         self._hop_start_x = self._x
         self._hop_cycle_started = now
@@ -684,7 +734,6 @@ class PetWindow(QWidget):
         else:
             available = left_edge - rect.left()
         if available < 4.0:
-            # Turn at the edge before spending a whole hop on a blocked step.
             self._direction *= -1
             self._facing = 1 if self._direction > 0 else -1
             if self._direction > 0:
@@ -696,7 +745,7 @@ class PetWindow(QWidget):
         self._hop_distance = distance if self._direction > 0 else -distance
 
     def _smooth_walk_step(self, now: float, dt: float) -> None:
-        """Continuous, butter-smooth horizontal stroll for 3D / 2.5D characters (zero stop-and-go hop stutter!)."""
+        """Continuous horizontal stroll for 3D / 2.5D characters."""
         self._resting_sit = False
         self._hop_y = 0.0
         self._hop_scale_x = 1.0
@@ -712,7 +761,8 @@ class PetWindow(QWidget):
 
         remaining = max(0.0, self._walk_until - now)
         ease_out = min(1.0, remaining / 0.45) if remaining < 0.45 else 1.0
-        target_vx = self._direction * 62.0 * ease_out
+        scale_factor = max(0.65, min(1.6, (self._pet_h / 216.0) ** 0.5))
+        target_vx = self._direction * 68.0 * scale_factor * ease_out
         blend = min(1.0, dt * 8.0)
         self._vx += (target_vx - self._vx) * blend
         self._x += self._vx * dt
@@ -738,10 +788,11 @@ class PetWindow(QWidget):
             self._vx = 0.0
             self._set_mode(Activity.IDLE.value)
             self._next_decision = now + self._rng.uniform(5.0, 10.0)
-        self.update()
+        if not self._renderer.is_3d or self._has_qt_overlay(now):
+            self.update()
 
     def _hop_step(self, now: float, dt: float) -> None:
-        if self._web3d is not None:
+        if self._renderer.is_3d:
             self._smooth_walk_step(now, dt)
             return
         sample: HopSample = self._hop.sample(now - self._hop_cycle_started)
@@ -768,8 +819,6 @@ class PetWindow(QWidget):
             self.move(round(self._x), round(self._y))
             if now >= self._walk_until:
                 self._set_mode(Activity.IDLE.value)
-                # After a short roam, stand and breathe for 5–10 s before the
-                # next autonomous decision, instead of immediately hopping on.
                 self._next_decision = now + self._rng.uniform(5.0, 10.0)
             else:
                 self._begin_hop(now)
@@ -807,13 +856,11 @@ class PetWindow(QWidget):
         if not self._at_floor(4.0):
             self._next_decision = now + self._autonomy.next_delay()
             return
-        # Don't juggle too many behaviours while a bubble is being read.
         if self._bubble and now < self._bubble.expires - 1.0:
             self._next_decision = now + 1.2
             return
         decision = self._autonomy.decide(now, can_walk=not self._bust_mode)
         if decision.is_walk:
-            # A roam is deliberately short: 2–3 hops, then idle breathing.
             self._start_walk(decision.direction)
         elif decision.is_sit:
             self._start_sit(decision.duration)
@@ -832,7 +879,6 @@ class PetWindow(QWidget):
             Activity.CLIMB.value,
         }:
             self._set_mode(Activity.IDLE.value)
-        # Push the next autonomous choice 8–15 s out after every interaction.
         self._next_decision = now + self._autonomy.next_delay()
 
     def _start_climb(self, side: int) -> None:
@@ -841,7 +887,6 @@ class PetWindow(QWidget):
         rect = self._current_screen_rect()
         self._climb_side = side
         if side > 0:
-            # right wall
             self._x = rect.right() - self._side - self._pet_w * 0.925
         else:
             self._x = rect.left() - self._side - self._pet_w * 0.075
@@ -856,73 +901,28 @@ class PetWindow(QWidget):
         self._next_climb_allowed = time.monotonic() + 18.0
 
     # ------------------------------------------------------------------
-    # public actions used by menus / tray
+    # renderer state sync
     # ------------------------------------------------------------------
-    def _maybe_auto_godot(self) -> None:
-        """Use Godot automatically when a local executable is available.
-
-        ``DESKLING_RENDERER=pyqt`` forces the native renderer.  If Godot exits
-        later, :meth:`_sync_godot_renderer` drops the bridge and QPainter
-        paints the pet again, so startup never depends on Godot.
-        """
-
-        if os.environ.get("DESKLING_RENDERER", "").strip().lower() in {
-            "pyqt",
-            "2d",
-            "0",
-            "off",
-        }:
-            return
-        self.enable_godot_renderer()
-
-    def enable_godot_renderer(self) -> bool:
-        """Optionally launch the Godot 4 render shell for this character.
-
-        The normal PyQt pet remains the input/tray owner; this bridge is for
-        machines that have a local Godot 4 executable and want the transparent
-        Godot preview.  It returns ``False`` cleanly when Godot is absent.
-        """
-
-        if self._godot_bridge is not None:
-            return True
-        try:
-            from .godot_bridge import GodotBridge
-        except Exception:
-            return False
-        bridge = GodotBridge(self.config.folder)
-        if not bridge.available:
-            return False
-        if not bridge.start(
-            width=self.width(),
-            height=self.height(),
-            x=self.x(),
-            y=self.y(),
-            scale=self._scale,
-            offset_x=self._side,
-            offset_y=self._top_space,
-        ):
-            return False
-        self._godot_bridge = bridge
-        self._sync_godot_renderer()
-        self.update()
-        return True
-
-    @property
-    def _godot_active(self) -> bool:
-        return self._godot_bridge is not None and self._godot_bridge.running
-
     def _sync_web3d_renderer(self, now: float, dt: float) -> None:
         """Stream live pose, expression, and mouse look-at coordinates to the 3D view."""
-        if self._web3d is None:
+        if not self._renderer.is_3d:
             return
         cursor = QCursor.pos()
         head = self.head_center_global()
-        look_x = max(-1.0, min(1.0, (cursor.x() - head.x()) / 380.0))
-        look_y = max(-1.0, min(1.0, -(cursor.y() - head.y()) / 320.0))
+        dx_px = float(cursor.x() - head.x())
+        dy_px = float(cursor.y() - head.y())
+        dist_px = math.hypot(dx_px, dy_px)
+        # Soft distance falloff: relax gaze gently when user works far away on the monitor
+        far_atten = 1.0 if dist_px <= 520.0 else max(0.32, 1.0 - (dist_px - 520.0) / 1400.0)
+        look_x = max(-1.0, min(1.0, dx_px / 440.0)) * far_atten
+        look_y = max(-1.0, min(1.0, -dy_px / 380.0)) * far_atten
 
-        # Decay pat glow smoothly
         if self._pat_glow > 0.0:
             self._pat_glow = max(0.0, self._pat_glow - dt * 1.4)
+        if self._interaction_pulse > 0.0:
+            self._interaction_pulse = max(0.0, self._interaction_pulse - dt * 1.15)
+            if self._interaction_pulse <= 0.0:
+                self._interaction_zone = ""
 
         blinking = now < self._blink_until
         expr = self.model.face(blinking)
@@ -940,21 +940,30 @@ class PetWindow(QWidget):
         tap_sx, tap_sy = self._tap_bounce.scales(now)
         vx = self._pointer_vx if self._mode == Activity.DRAG.value else self._vx
         food_url = ""
+        food_id = ""
         eat_progress = 0.0
         food_spicy = False
         if self._mode == Activity.EAT.value and self._food_item is not None:
+            food_id = str(self._food_item.id or "")
             eat_progress = max(
                 0.0,
                 min(1.0, (now - self._eat_started) / max(0.1, self._eat_end - self._eat_started)),
             )
             food_spicy = bool(self._food_item.anger > 0)
-            food_path = self._food_item.file
-            if food_path.is_file():
-                try:
-                    food_url = self._web3d.asset_url(food_path)
-                except Exception:
-                    food_url = ""
-        self._web3d.push_state(
+            food_url = self._renderer.asset_url(self._food_item.file)
+
+        speaking = bool(self._bubble is not None and now < self._bubble.hold_until)
+        speak_seed = (sum(ord(ch) for ch in self._bubble.text) & 0xFFFF) if (speaking and self._bubble is not None) else 0
+        voice_e, voice_aa, voice_ih, voice_ou, voice_ee = (0.0, 0.0, 0.0, 0.0, 0.0)
+        if self.audio is not None:
+            try:
+                voice_e, voice_aa, voice_ih, voice_ou, voice_ee = self.audio.current_lipsync(
+                    self.config.slug, now
+                )
+            except Exception:
+                voice_e = voice_aa = voice_ih = voice_ou = voice_ee = 0.0
+
+        self._renderer.push_state(
             {
                 "mode": "sleep" if not self.model.awake() else self._mode,
                 "expression": expr,
@@ -968,38 +977,27 @@ class PetWindow(QWidget):
                 "patIntensity": round(float(self._pat_glow), 3),
                 "landSquash": round(float(self._rig_pose.squash), 4),
                 "foodUrl": food_url,
+                "foodId": food_id,
                 "eatProgress": round(float(eat_progress), 3),
                 "foodSpicy": food_spicy,
+                "speaking": speaking,
+                "speakSeed": speak_seed,
+                "voiceEnergy": round(float(voice_e), 3),
+                "voiceAa": round(float(voice_aa), 3),
+                "voiceIh": round(float(voice_ih), 3),
+                "voiceOu": round(float(voice_ou), 3),
+                "voiceEe": round(float(voice_ee), 3),
+                "perched": bool(self._perch_hwnd),
+                "petHeight": int(self._pet_h),
+                "interactionZone": self._interaction_zone,
+                "interactionPulse": round(float(self._interaction_pulse), 3),
+                "interactionSide": int(self._interaction_side),
             }
         )
 
-    def _sync_godot_renderer(self) -> None:
-        if self._godot_bridge is None:
-            return
-        if not self._godot_bridge.running:
-            try:
-                self._godot_bridge.stop()
-            except Exception:
-                pass
-            self._godot_bridge = None
-            self.update()
-            return
-        try:
-            self._godot_bridge.update(
-                x=self.x(),
-                y=self.y(),
-                width=self.width(),
-                height=self.height(),
-                scale=self._scale,
-                offset_x=self._side,
-                offset_y=self._top_space,
-                state=self._mode,
-                pose=self._current_pose(),
-                vx=self._pointer_vx,
-            )
-        except Exception:
-            log.debug("Godot renderer state update failed", exc_info=True)
-
+    # ------------------------------------------------------------------
+    # public actions used by menus / tray
+    # ------------------------------------------------------------------
     def activate(self) -> None:
         self.raise_()
         self.activated.emit(self)
@@ -1031,8 +1029,7 @@ class PetWindow(QWidget):
         self._interrupt_autonomy()
         if self._mode in {Activity.SLEEP.value, Activity.SIT.value}:
             self._set_mode(Activity.IDLE.value)
-        if self._web3d is not None:
-            self._web3d.trigger_action(action_name, duration)
+        self._renderer.trigger_action(action_name, duration)
         self._tap_bounce.trigger(time.monotonic(), 0.7)
         if action_name in {"dance", "jump", "wave"}:
             self._spawn_sparkles(4)
@@ -1061,13 +1058,18 @@ class PetWindow(QWidget):
             self.update()
             return
         self._spawn_hearts(3 if self._pat_count % 4 else 5)
-        self._play_sfx("pat")
         if force or self._bubble is None or self._pat_count % 3 == 1:
             self.say(self.config.pick_line("pat"), priority=1, voice_kind="happy")
+        self._play_sfx("pat")
         self._notify_stats()
         self.update()
 
-    def poke(self) -> None:
+    def _trigger_zone_feedback(self, zone: str, side: int = 1) -> None:
+        self._interaction_zone = zone
+        self._interaction_pulse = 1.0
+        self._interaction_side = 1 if side >= 0 else -1
+
+    def poke(self, *, zone: str = "", side: int = 1) -> None:
         if self._mode == Activity.RAGE.value:
             return
         if self._mode == Activity.SLEEP.value:
@@ -1076,28 +1078,61 @@ class PetWindow(QWidget):
         self._interacted = True
         self._interrupt_autonomy()
         now = time.monotonic()
+        if zone:
+            self._trigger_zone_feedback(zone, side)
         combo = self._register_click(now)
         anger_before = self.model.anger
         ready = self.model.poke()
         if not combo:
-            self._play_sfx("pop")
             self._play_voice("poke")
+            self._play_sfx("pop")
         self._spawn_sparkles(2)
-        # Crossing an anger band gets its own comment; otherwise the usual
-        # "stop poking me" line.  A 3-hit combo uses the rage line instead.
         line = self._note_anger_rise(anger_before)
         if not combo:
-            self.say(line or self.config.pick_line("poke"), priority=2, voice=False)
+            pool = zone if (zone == "cheek" and "cheek" in self.config.lines) else "poke"
+            self.say(line or self.config.pick_line(pool), priority=2, voice=False)
         if ready:
             self._rage_pending_at = time.monotonic() + 0.55
         self._notify_stats()
         self.update()
 
+    def poke_belly(self, side: int = 1) -> None:
+        """Ticklish belly-poke reaction with giggle motion & happy/surprised feedback."""
+        if self._mode == Activity.RAGE.value:
+            return
+        if self._mode == Activity.SLEEP.value:
+            self.wake_up(by_user=True)
+            return
+        self._interacted = True
+        self._interrupt_autonomy()
+        self._trigger_zone_feedback("belly", side)
+        self.model.pulse(Expression.HAPPY.value, 1.1)
+        self._spawn_sparkles(2)
+        self._spawn_hearts(1)
+        self._play_sfx("pop")
+        if not self._register_click():
+            self.say(self.config.pick_line("belly"), priority=1, voice_kind="happy")
+        self._notify_stats()
+        self.update()
+
+    def pat_head_top(self, side: int = 1) -> None:
+        """Gentle crown-of-head pat triggered by clicking the very top of the head."""
+        if self._mode == Activity.RAGE.value:
+            return
+        if self._mode == Activity.SLEEP.value:
+            self.pat(force=True)
+            return
+        self._interacted = True
+        self._trigger_zone_feedback("head_top", side)
+        self._tap_bounce.trigger(time.monotonic(), strength=0.45)
+        self.pat(force=True)
+        if self._bubble is None or self._pat_count % 2 == 1:
+            self.say(self.config.pick_line("head_top"), priority=1, voice_kind="happy")
+
     def _register_click(self, now: float | None = None) -> bool:
         """Bounce the sprite and return True when this click made a combo."""
 
         now = time.monotonic() if now is None else now
-        # 0.8 × the configured 5% envelope = a 4% vertical jelly squash.
         self._tap_bounce.trigger(now, strength=0.8)
         if self._click_combo.tap(now):
             self._trigger_combo(now)
@@ -1105,20 +1140,21 @@ class PetWindow(QWidget):
         return False
 
     def _trigger_combo(self, now: float) -> None:
-        """Rapid-click reaction: jumping 💢, red-hot face and a rage line."""
+        """Rapid-click reaction: jumping 💢, angry face and a rage line."""
 
         self._combo_mark_born = now
         self._combo_mark_until = now + self.config.motion.combo_mark_seconds
         self._combo_angry_until = now + self.config.motion.combo_angry_seconds
         self.model.pulse(Expression.ANGRY.value, self.config.motion.combo_angry_seconds)
         self._rig.kick(0.9)
-        self._play_sfx("rage")
+        self._rig_active_until = now + 0.8
         self.say(
             self.config.pick_line("rage"),
             priority=3,
             duration=2.6,
             voice_kind="angry",
         )
+        self._play_sfx("rage")
         self.update()
 
     def _note_anger_rise(self, before: float) -> str:
@@ -1141,7 +1177,6 @@ class PetWindow(QWidget):
         self._cancel_study()
         anger_before = self.model.anger
         outcome = self.model.feed(food)
-        # Keep the original PNG; the socket layer owns scaling/placement.
         self._food_pixmap = self.common.pixmap(food.file)
         self._food_item = food
         self._food_start_eat()
@@ -1203,9 +1238,9 @@ class PetWindow(QWidget):
         self._food_pixmap = pm
         self._food_item = None
         self._food_start_eat()
-        self._play_sfx("eat")
         line = self.config.pick_line("file_eat")
         self.say(f"「{short_name}」……{line}", priority=1, voice_kind="happy")
+        self._play_sfx("eat")
         self._notify_stats()
         self.update()
 
@@ -1213,8 +1248,9 @@ class PetWindow(QWidget):
         self._eat_started = time.monotonic()
         self._eat_end = self._eat_started + 2.25
         self._crumbing_done = False
-        self._snap_x()
-        self._set_grounded()
+        if not self._perch_hwnd:
+            self._snap_x()
+            self._set_grounded()
         self._set_mode(Activity.EAT.value)
 
     def sleep_now(self, *, auto: bool = False) -> None:
@@ -1224,8 +1260,9 @@ class PetWindow(QWidget):
             return
         self._interrupt_autonomy()
         self._cancel_study()
-        self._snap_x()
-        self._set_grounded()
+        if not self._perch_hwnd:
+            self._snap_x()
+            self._set_grounded()
         self._set_mode(Activity.SLEEP.value)
         if not auto:
             self.say(self.config.pick_line("sleep"), priority=1, voice_kind="sleep")
@@ -1244,7 +1281,32 @@ class PetWindow(QWidget):
             self.say(self.config.pick_line("wake"), priority=2 if by_user else 1, voice_kind="happy")
         self._notify_stats()
 
-    def study_now(self) -> None:
+    def set_face_rig(self, face_rig: dict[str, Any] | None) -> None:
+        """Hot-apply calibrated 2.5D face landmarks to the active renderer."""
+
+        self._renderer.set_face_rig(face_rig)
+
+    def face_towards_x(self, target_global_x: float) -> None:
+        """Orient the pet toward a horizontal screen coordinate (used for social encounters)."""
+
+        center_x = self._x + self._side + self._pet_w * 0.5
+        if abs(target_global_x - center_x) >= 4.0:
+            self._facing = 1 if target_global_x >= center_x else -1
+
+    def pomodoro_remaining(self, now: float | None = None) -> float:
+        """Remaining seconds in the active study / Pomodoro timer, or 0 if inactive."""
+
+        if self._mode != Activity.STUDY.value or self._study_total <= 0.0:
+            return 0.0
+        t = time.monotonic() if now is None else now
+        return max(0.0, self._study_end - t)
+
+    def start_pomodoro(self, minutes: float = 25.0) -> None:
+        """Start a Pomodoro focus companion session with HUD countdown and confetti reward."""
+
+        self.study_now(duration_seconds=max(5.0, float(minutes) * 60.0), pomodoro=True)
+
+    def study_now(self, duration_seconds: float = 30.0, *, pomodoro: bool = False) -> None:
         if self._mode == Activity.RAGE.value:
             return
         if self._mode == Activity.SLEEP.value:
@@ -1252,44 +1314,99 @@ class PetWindow(QWidget):
         if self._mode == Activity.EAT.value:
             return
         self._interrupt_autonomy()
-        self._snap_x()
-        self._set_grounded()
+        if not self._perch_hwnd:
+            self._snap_x()
+            self._set_grounded()
+        now = time.monotonic()
+        self._study_started = now
+        self._study_total = max(5.0, float(duration_seconds))
+        self._study_end = now + self._study_total
+        self._study_is_pomodoro = bool(pomodoro)
+        self._study_mid_cheered = False
+        self._last_pomodoro_sec = -1
         self._set_mode(Activity.STUDY.value)
-        self.say(self.config.pick_line("study"), priority=1)
-        self._spawn_sparkles(2)
+        if pomodoro:
+            mins = max(1, int(round(self._study_total / 60.0)))
+            line = self.config.pick_line("pomodoro_start", fallback="study")
+            self.say(f"{line}（{mins} 分钟）", priority=1, duration=3.8, voice_kind="happy")
+            self._spawn_sparkles(4)
+        else:
+            self.say(self.config.pick_line("study"), priority=1)
+            self._spawn_sparkles(2)
         self._play_sfx("sparkle")
 
     def stop_studying(self) -> None:
         if self._mode != Activity.STUDY.value:
             return
+        was_pomodoro = self._study_is_pomodoro
+        self._study_total = 0.0
+        self._study_is_pomodoro = False
         self._set_mode(Activity.IDLE.value)
-        self.say(self.config.pick_line("study_end"), priority=1)
+        if was_pomodoro:
+            self.say("本轮番茄钟先暂停啦，休息一下再继续～", priority=1)
+        else:
+            self.say(self.config.pick_line("study_end"), priority=1)
         self._spawn_sparkles(2)
+
+    def _complete_study(self, now: float) -> None:
+        was_pomodoro = self._study_is_pomodoro
+        self._study_total = 0.0
+        self._study_is_pomodoro = False
+        self._study_mid_cheered = False
+        self._set_mode(Activity.IDLE.value)
+        if was_pomodoro:
+            count = self.settings.record_pomodoro_completion()
+            saver = getattr(self.manager, "save_settings", None)
+            if callable(saver):
+                try:
+                    saver()
+                except Exception:
+                    pass
+            self.model.anger = max(0.0, self.model.anger - 12.0)
+            self.model.energy = min(100.0, self.model.energy + 6.0)
+            self.model.pulse(Expression.HAPPY.value, 3.8)
+            self._spawn_confetti(32)
+            self._spawn_sparkles(6)
+            self._play_sfx("sparkle")
+            self.perform_action("jump", 2.2)
+            line = self.config.pick_line("pomodoro_done", fallback="study_end")
+            self.say(
+                f"🎉 {line}（今日第 {count} 个番茄）",
+                priority=2,
+                duration=5.2,
+                voice_kind="happy",
+            )
+            self._notify_stats()
+        else:
+            self._spawn_confetti(10)
+            self._spawn_sparkles(2)
+            self.say(self.config.pick_line("study_end"), priority=1)
 
     def _cancel_study(self) -> None:
         if self._mode == Activity.STUDY.value:
+            self._study_total = 0.0
+            self._study_is_pomodoro = False
             self._set_mode(Activity.IDLE.value)
 
     def toggle_wardrobe(self, item: WardrobeItem) -> None:
-        """Toggle one small accessory (head_top / face / hand).
-
-        There is intentionally no torso/outfit branch: a full-body garment PNG
-        cannot follow arbitrary silhouettes and used to show up as a misplaced
-        rectangle.  Only anchor-mounted accessories are supported.
-        """
+        """Toggle one small accessory (head_top / face / hand), deterministically replacing same-slot items."""
 
         if not self.config.has_costumes or not item.is_accessory:
-            # Custom single-image characters have no costume pack; catalogue
-            # wigs/shades must never be glued onto them.
             return
         self._interrupt_autonomy()
-        access = set(self._accessories)
-        if item.id in access:
-            access.remove(item.id)
+        current = list(self._accessories)
+        if item.id in current:
+            updated = [acc_id for acc_id in current if acc_id != item.id]
         else:
-            access.add(item.id)
-        self._accessories = self._normalise_accessories(access)
-        self._set_grounded()
+            updated = [
+                acc_id
+                for acc_id in current
+                if (existing := self.catalog.item(acc_id)) is None or existing.mount != item.mount
+            ]
+            updated.append(item.id)
+        self._accessories = self._normalise_accessories(updated)
+        if not self._perch_hwnd:
+            self._set_grounded()
         self._spawn_sparkles(4)
         self._play_sfx("sparkle")
         self.say(
@@ -1368,12 +1485,7 @@ class PetWindow(QWidget):
         voice_kind: str = "",
         voice: bool = False,
     ) -> None:
-        """Pop a comic bubble above the head.
-
-        ``duration`` is how long the bubble stays fully readable; after that it
-        fades out over :data:`BUBBLE_FADE` seconds.  Interaction bubbles use
-        :data:`BUBBLE_HOLD` by default.
-        """
+        """Pop a comic bubble above the head."""
 
         text = str(text).strip()
         if not text:
@@ -1393,7 +1505,13 @@ class PetWindow(QWidget):
             voice=voice_kind,
         )
         self._last_bubble_line = text
-        if voice_kind:
+        spoken_tts = False
+        if self.audio is not None and self.settings.sound_enabled and self.settings.tts_enabled:
+            try:
+                spoken_tts = bool(self.audio.speak_tts(self.config, text))
+            except Exception:
+                log.debug("tts playback failed", exc_info=True)
+        if voice_kind and not spoken_tts:
             self._play_voice(voice_kind)
         self.update()
 
@@ -1427,6 +1545,30 @@ class PetWindow(QWidget):
                     max_life=1.3,
                     size=self._rng.uniform(10, 17),
                     colour=QColor(self._rng.choice(("#F27793", "#F49BAA", "#E75C78", "#FFB1BB"))),
+                )
+            )
+
+    def _spawn_confetti(self, count: int = 28) -> None:
+        """Burst festive fluttering confetti ribbons above the character."""
+
+        hx, hy, hw, _hh = self.config.head_rect
+        cx = self._side + (hx + hw * 0.5) * self._pet_w
+        cy = self._top_space + max(0.0, hy) * self._pet_h
+        palette = ("#FF6B8B", "#FFD166", "#56CFE1", "#80ED99", "#B388FF", "#FF9F1C")
+        for _ in range(max(1, count)):
+            self._add_particle(
+                Particle(
+                    kind="confetti",
+                    x=cx + self._rng.uniform(-self._pet_w * 0.45, self._pet_w * 0.45),
+                    y=cy + self._rng.uniform(-24.0, 12.0),
+                    vx=self._rng.uniform(-110.0, 110.0),
+                    vy=self._rng.uniform(-185.0, -75.0),
+                    life=self._rng.uniform(1.4, 2.3),
+                    max_life=2.3,
+                    size=self._rng.uniform(7.5, 11.5),
+                    colour=QColor(self._rng.choice(palette)),
+                    gravity=220.0,
+                    phase=self._rng.uniform(0.0, math.tau),
                 )
             )
 
@@ -1488,9 +1630,9 @@ class PetWindow(QWidget):
             )
 
     def _spawn_zzz(self, count: int = 1) -> None:
-        """Float the sleeping 💤 puffs just above the hat."""
+        """Float sleeping 💤 puffs just above the head."""
 
-        hx, hy, hw, hh = self.config.head_rect
+        hx, hy, hw, _hh = self.config.head_rect
         cx = self._side + (hx + hw * 0.88) * self._pet_w
         cy = self._top_space + (hy - 0.015) * self._pet_h
         base_size = max(14.0, self._pet_w * 0.10)
@@ -1518,8 +1660,6 @@ class PetWindow(QWidget):
             del self._particles[: len(self._particles) - MAX_PARTICLES]
 
     def _start_sweat(self) -> None:
-        """Show the ambient held sweat drop without touching the face."""
-
         self._sweat_visible = True
         self._sweat_target = 1.0
 
@@ -1534,6 +1674,17 @@ class PetWindow(QWidget):
         if self._sweat_target <= 0.0 and self._sweat_alpha < 0.01:
             self._sweat_alpha = 0.0
             self._sweat_visible = False
+
+    def _has_qt_overlay(self, now: float) -> bool:
+        return bool(
+            self._bubble is not None
+            or self._particles
+            or self._sweat_alpha > 0.01
+            or self._drop_hover
+            or self._mode == Activity.RAGE.value
+            or (self._mode == Activity.STUDY.value and self._study_total > 0.0)
+            or now < self._combo_mark_until
+        )
 
     # ------------------------------------------------------------------
     # update loop
@@ -1550,15 +1701,36 @@ class PetWindow(QWidget):
 
         self.model.tick(dt)
         self._sync_anger_band()
+        # Safety net: if OS focus loss / screenshot overlay swallowed mouseReleaseEvent,
+        # never leave the pet stuck permanently in drag mode with a frozen sweat drop.
+        if (self._pressed or self._dragging) and not (
+            QApplication.mouseButtons() & Qt.MouseButton.LeftButton
+        ):
+            was_dragging = self._dragging
+            self._pressed = False
+            self._dragging = False
+            self._woke_on_press = False
+            if was_dragging:
+                self._release_with_physics()
+            else:
+                self._fade_sweat()
+            self._set_cursor_shape(Qt.CursorShape.ArrowCursor)
         self._update_blink(now)
         self._update_bubble(now)
         self._update_behavior(now, dt)
-        self._update_rig(now, dt)
-        self._update_head_inertia(dt)
+        if self._renderer.is_3d:
+            if self._mode == Activity.DRAG.value and now - self._last_pointer_time > 0.07:
+                decay = max(0.0, 1.0 - dt * 12.0)
+                self._pointer_vx *= decay
+                self._pointer_vy *= decay
+            if now < self._rig_active_until or abs(self._rig_pose.squash) > 0.0005:
+                self._update_rig(now, dt)
+        else:
+            self._update_rig(now, dt)
+            self._update_head_inertia(dt)
         self._update_particles(dt)
         self._update_sweat(now, dt)
         self._update_auto_life(now)
-        self._sync_godot_renderer()
         self._sync_web3d_renderer(now, dt)
 
         if self._rage_pending_at is not None and now >= self._rage_pending_at:
@@ -1583,7 +1755,30 @@ class PetWindow(QWidget):
                     priority=0,
                     duration=5.5,
                 )
-        self.update()
+
+        if self._renderer.is_3d:
+            has_overlay = self._has_qt_overlay(now)
+            only_study_hud = (
+                has_overlay
+                and self._mode == Activity.STUDY.value
+                and self._study_total > 0.0
+                and self._bubble is None
+                and not self._particles
+                and self._sweat_alpha <= 0.01
+                and not self._drop_hover
+                and now >= self._combo_mark_until
+            )
+            if only_study_hud:
+                sec = int(math.ceil(max(0.0, self._study_end - now)))
+                if sec != self._last_pomodoro_sec or not self._had_qt_overlay:
+                    self._last_pomodoro_sec = sec
+                    self.update()
+            elif has_overlay or self._had_qt_overlay:
+                self._last_pomodoro_sec = -1
+                self.update()
+            self._had_qt_overlay = has_overlay
+        else:
+            self.update()
 
     def _update_blink(self, now: float) -> None:
         motion = self.config.motion
@@ -1631,8 +1826,6 @@ class PetWindow(QWidget):
         else:
             target = 0.0
         target = max(-6.0, min(6.0, target))
-        # A light spring keeps the head one beat behind the torso, then lets
-        # it settle without oscillation or a snap.
         accel = (target - self._head_inertia) * 70.0 - self._head_inertia_v * 11.0
         self._head_inertia_v += accel * dt
         self._head_inertia += self._head_inertia_v * dt
@@ -1666,7 +1859,6 @@ class PetWindow(QWidget):
             if self._perch_hwnd and mode != Activity.WALK.value:
                 if self._sync_perch_position():
                     if mode == Activity.SIT.value:
-                        # Stay perched comfortably on the window until dragged or told to move
                         self._sit_until = max(self._sit_until, now + 4.0)
                 else:
                     self._set_mode(Activity.FALL.value)
@@ -1705,10 +1897,21 @@ class PetWindow(QWidget):
                 if self._rng.random() < 0.55:
                     self._spawn_hearts(2)
         elif mode == Activity.STUDY.value:
+            if (
+                self._study_is_pomodoro
+                and not self._study_mid_cheered
+                and self._study_total >= 60.0
+                and (now - self._study_started) >= self._study_total * 0.5
+            ):
+                self._study_mid_cheered = True
+                self.say(
+                    self.config.pick_line("pomodoro_mid", fallback="study"),
+                    priority=0,
+                    duration=3.6,
+                )
+                self._spawn_sparkles(3)
             if now >= self._study_end:
-                self._set_mode(Activity.IDLE.value)
-                self.say(self.config.pick_line("study_end"), priority=1)
-                self._spawn_sparkles(2)
+                self._complete_study(now)
         elif mode == Activity.SLEEP.value:
             if now >= self._next_zzz:
                 self._spawn_zzz(1)
@@ -1725,9 +1928,9 @@ class PetWindow(QWidget):
                 self.update()
         elif mode == Activity.DRAG.value:
             self._direction = 1 if self._vx >= 0 else -1
-        # an automatic rage even if the last interaction wasn't a poke
         if (
-            self._mode not in {Activity.RAGE.value, Activity.DRAG.value, Activity.FALL.value, Activity.SLEEP.value}
+            self._mode
+            not in {Activity.RAGE.value, Activity.DRAG.value, Activity.FALL.value, Activity.SLEEP.value}
             and self.model.can_rage()
             and self._rage_pending_at is None
         ):
@@ -1748,13 +1951,12 @@ class PetWindow(QWidget):
             self._vx = -abs(self._vx) * 0.3
         self._y = max(self._y, rect.top() - 100.0)
 
-        # Desktop Mate style: catch any visible application window top edge while falling!
         if self._vy > 0 and self._landed_from_drag:
             feet_x = self._x + self._side + self._pet_w / 2.0
             curr_feet_y = self._y + self._top_space + self._pet_h
             hit = self._find_window_perch(feet_x, prev_feet_y, curr_feet_y, tolerance=18.0)
             if hit is not None:
-                hwnd, wl, wt = hit
+                hwnd, wl, _wt = hit
                 self._perch_hwnd = hwnd
                 self._perch_offset_x = feet_x - wl
                 self._vx = 0.0
@@ -1763,6 +1965,7 @@ class PetWindow(QWidget):
                 self._landed_from_drag = False
                 self._sync_perch_position()
                 self._rig.land(220.0, bounce=False)
+                self._rig_active_until = now + 0.8
                 self._sit_until = now + 20.0
                 self._set_mode(Activity.SIT.value)
                 self._spawn_sparkles(2)
@@ -1774,6 +1977,7 @@ class PetWindow(QWidget):
             self._y = ground
             if impact > 280.0 and self._fall_bounces < 2:
                 self._rig.land(impact, bounce=True)
+                self._rig_active_until = now + 0.8
                 self._vy = -impact * 0.28
                 self._vx *= 0.65
                 self._fall_bounces += 1
@@ -1781,6 +1985,7 @@ class PetWindow(QWidget):
                 self._play_sfx("pop")
             else:
                 self._rig.land(impact)
+                self._rig_active_until = now + 0.8
                 self._vy = 0.0
                 self._vx = 0.0
                 self._y = ground
@@ -1822,6 +2027,11 @@ class PetWindow(QWidget):
             if particle.kind == "zzz":
                 elapsed = particle.max_life - particle.life
                 particle.x += math.sin(elapsed * 2.6 + particle.phase) * 9.0 * dt
+            elif particle.kind == "confetti":
+                particle.phase += dt * 7.5
+                particle.vx *= max(0.0, 1.0 - dt * 1.6)
+                particle.vy = min(particle.vy, 115.0)
+                particle.x += math.sin(particle.phase) * 24.0 * dt
             if particle.kind in {"heart", "sparkle", "anger", "zzz"}:
                 particle.vx *= 0.985
             alive.append(particle)
@@ -1869,16 +2079,19 @@ class PetWindow(QWidget):
         if not self.model.force_rage():
             self._rage_pending_at = None
             return False
-        self._snap_x()
-        self._set_grounded()
+        if not self._perch_hwnd:
+            self._snap_x()
+            self._set_grounded()
         self._set_mode(Activity.RAGE.value)
-        self._rage_end = time.monotonic() + 2.9
-        self._tap_bounce.trigger(time.monotonic(), strength=0.9)
+        now = time.monotonic()
+        self._rage_end = now + 2.9
+        self._tap_bounce.trigger(now, strength=0.9)
         self._rig.kick(1.6)
+        self._rig_active_until = now + 1.0
         self._rage_emit_line = self.config.pick_line("rage")
         self.say(self._rage_emit_line, priority=3, duration=3.2, voice_kind="angry")
         self._play_sfx("rage")
-        self._rage_emit_at = time.monotonic() + 0.18
+        self._rage_emit_at = now + 0.18
         self._notify_stats()
         return True
 
@@ -1889,7 +2102,7 @@ class PetWindow(QWidget):
             pass
 
     # ------------------------------------------------------------------
-    # painting
+    # painting & 2D helpers
     # ------------------------------------------------------------------
     def _current_pose(self) -> str:
         if self._mode in {
@@ -1914,19 +2127,13 @@ class PetWindow(QWidget):
 
     def _current_expression(self) -> str:
         if self.config.face_static:
-            # Locked to the untouched head.png: no blink/angry/sleep swap at
-            # all.  Emotion is expressed only by the external 💢 accessory.
             return "normal"
         now = time.monotonic()
         available = self.config.expressions
-        # While suspended, keep the original clean face.  The held reaction is
-        # an ambient sweat drop above the head, never a painted-on expression.
         if self._mode == Activity.DRAG.value:
             if "normal" in available:
                 return "normal"
             return next(iter(available), "normal")
-        # A rapid-click combo overrides the usual hit/poke face so the doll
-        # actually looks angry instead of merely surprised.
         if now < self._combo_angry_until and "angry" in available:
             return "angry"
         blink = now < self._blink_until
@@ -1939,23 +2146,10 @@ class PetWindow(QWidget):
             return "normal"
         return next(iter(available), "normal")
 
-    def _paint_character(self, painter: QPainter, now: float) -> None:
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        # Sleeping is the same live head/body sprite: a slow breath plus the
-        # floating 💤 puffs.  No bed, blanket or other code-drawn prop is ever
-        # composited over the character, so the old broken-quilt look is gone.
-        self._paint_live_sprite(painter, now)
-
     def _sprite_breath(self, now: float) -> tuple[float, float]:
-        """Whole-sprite breathing for single-layer characters and sleep."""
-
         motion = self.config.motion
         if self._mode == Activity.SLEEP.value:
-            wave = math.sin(
-                (now - self._mode_started) * motion.sleep_breath_speed
-            )
-            # A slow chest swell; the tiny width counter-change keeps the
-            # sprite from looking like a sticker being mechanically scaled.
+            wave = math.sin((now - self._mode_started) * motion.sleep_breath_speed)
             return (
                 1.0 - motion.sleep_breath_width * wave,
                 1.0 + motion.sleep_breath_scale * wave,
@@ -1971,13 +2165,9 @@ class PetWindow(QWidget):
                 1.0 - motion.idle_breath_width * wave,
                 1.0 + motion.idle_breath_scale * wave,
             )
-        # Idle / walk / sit breathing is handled by the whole-anchor bob in
-        # _anchor_bob(), so the single-image body is not stretched.
         return 1.0, 1.0
 
     def _anchor_bob(self, now: float) -> float:
-        """Low-frequency whole-anchor float for flat single-image pets."""
-
         if self._mode not in {
             Activity.IDLE.value,
             Activity.WALK.value,
@@ -1991,27 +2181,13 @@ class PetWindow(QWidget):
         )
 
     def _rotation_anchor(self) -> tuple[float, float]:
-        """Design-space point the whole sprite rotates around."""
-
         if self._mode == Activity.FALL.value:
-            # In the air the doll hangs around its chest rather than nailing
-            # its feet to the bottom edge.
             return self._cw * 0.5, self._ch * 0.58
         if self._mode == Activity.DRAG.value:
-            # A held paper doll swings from roughly its centre of mass, not
-            # from the floor; otherwise the cursor appears to drag the feet.
             return self._cw * 0.5, self._ch * 0.46
         return self._cw * 0.5, self._ch
 
     def _uses_pose_texture(self, pose_name: str) -> bool:
-        """Whether the current pose is drawn from a pose PNG.
-
-        Single-body characters always use pose textures.  A rigged character
-        keeps its articulated body for its built-in walk/drag layers, but a
-        *new* dedicated texture (``sit.png``, ``walk.png``, ``drag.png`` …)
-        replaces the rig for that pose so pose packs still work.
-        """
-
         if not self.assets.has_rig:
             return True
         if not self.config.has_dedicated_pose(pose_name):
@@ -2032,220 +2208,6 @@ class PetWindow(QWidget):
         legacy = self.config.layer_path(legacy_role)
         return legacy is None or path.resolve() != legacy.resolve()
 
-    def _paint_live_sprite(self, painter: QPainter, now: float) -> None:
-        pose = self._rig_pose
-        pose_name = self._current_pose()
-        use_pose_texture = self._uses_pose_texture(pose_name)
-        expression = self._current_expression()
-        head = self.assets.compose_head(expression, self._accessories)
-
-        # A pose-texture walk has no limb rig, so give it a small paper-doll
-        # sway/bob.  Articulated rig walks already animate their torso/limbs.
-        gait_angle = 0.0
-        gait_x = 0.0
-        gait_y = 0.0
-        if self._mode == Activity.WALK.value and use_pose_texture:
-            gait = (now - self._mode_started) * 7.2
-            gait_angle = math.sin(gait) * 1.6
-            gait_x = math.sin(gait) * 1.2
-            gait_y = -abs(math.sin(gait)) * 1.0
-        body_angle = pose.body_angle + gait_angle
-
-        tap_x, tap_y = self._tap_bounce.scales(now)
-        breath_x, breath_y = self._sprite_breath(now)
-        scale_x = self._scale * pose.scale_x * tap_x * breath_x * self._hop_scale_x
-        scale_y = self._scale * pose.scale_y * tap_y * breath_y * self._hop_scale_y
-
-        feet_x = self._side + self._pet_w / 2
-        feet_y = (
-            self._top_space
-            + self._pet_h
-            + (pose.bob + self._anchor_bob(now)) * self._scale
-            + self._hop_y
-        )
-
-        painter.save()
-        # Squash, stretch and the click bounce all scale around the feet, so
-        # the character stays grounded and the head does the visible bobbing.
-        painter.translate(feet_x, feet_y)
-        painter.scale(scale_x, scale_y)
-        painter.translate(-self._cw / 2, -self._ch)
-        if abs(gait_x) > 0.001 or abs(gait_y) > 0.001:
-            painter.translate(gait_x, gait_y)
-        anchor_x, anchor_y = self._rotation_anchor()
-        if abs(body_angle) > 0.001:
-            painter.translate(anchor_x, anchor_y)
-            painter.rotate(body_angle)
-            painter.translate(-anchor_x, -anchor_y)
-        if self._facing < 0:
-            # Mirror the whole painting around its vertical centre so a left
-            # hop shows the character facing left instead of moonwalking.
-            painter.translate(self._cw, 0.0)
-            painter.scale(-1.0, 1.0)
-
-        hx, hy = self.config.pivot("head")
-        nx = hx * self._cw
-        ny = hy * self._ch
-
-        if use_pose_texture:
-            body = self.assets.compose_body(pose_name, self._accessories)
-            painter.drawPixmap(0, 0, body)
-        else:
-            self._paint_rig_body(painter, pose)
-        if self._mode == Activity.STUDY.value:
-            self._paint_book(painter)
-
-        idle_tilt = (
-            self._idle_tilt_angle if now < self._idle_tilt_until else 0.0
-        )
-        head_angle = pose.head_tilt + idle_tilt + self._head_inertia
-        painter.save()
-        painter.translate(nx, ny + pose.head_bob)
-        painter.rotate(head_angle)
-        painter.translate(-nx, -ny)
-        painter.drawPixmap(0, 0, head)
-        painter.restore()
-
-        if self._mode == Activity.EAT.value and self._food_pixmap is not None:
-            self._paint_held_food(painter)
-        painter.restore()
-
-    def _paint_combo_mark(self, painter: QPainter, now: float) -> None:
-        """Paint the jumping 💢 that appears after three rapid clicks."""
-
-        if now >= self._combo_mark_until:
-            return
-        elapsed = max(0.0, now - self._combo_mark_born)
-        life = elapsed / self.config.motion.combo_mark_seconds
-        if life >= 1.0:
-            return
-        hx, hy, hw, hh = self.config.head_rect
-        base_x = self._side + (hx + hw * 0.86) * self._pet_w
-        base_y = self._top_space + (hy + hh * 0.03) * self._pet_h
-        jump = -abs(math.sin(elapsed * 9.5)) * self._pet_h * 0.035 * (1.0 - life)
-        x = base_x + math.sin(elapsed * 13.0) * self._pet_w * 0.012
-        y = base_y + jump
-        size = max(15, int(self._pet_w * 0.13))
-        mark_font = emoji_font(size)
-        opacity = 1.0 if life < 0.72 else max(0.0, (1.0 - life) / 0.28)
-        pop = min(1.0, elapsed / 0.10)
-        scale = 0.72 + 0.28 * (1.0 - (1.0 - pop) ** 2)
-        scale += 0.04 * math.sin(elapsed * 19.0)
-        painter.save()
-        painter.setOpacity(opacity)
-        painter.translate(x, y)
-        painter.rotate(math.sin(elapsed * 11.0) * 9.0)
-        painter.scale(scale, scale)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 92, 102, 46))
-        halo = size * 0.62
-        painter.drawEllipse(QPointF(0, 0), halo, halo)
-        painter.setFont(mark_font)
-        painter.setPen(QColor(70, 26, 36))
-        painter.drawText(
-            QRectF(-size * 0.95, -size * 0.62, size * 1.9, size * 1.3),
-            Qt.AlignmentFlag.AlignCenter,
-            "💢",
-        )
-        painter.restore()
-
-    def _paint_rage_mark(self, painter: QPainter, now: float) -> None:
-        """Single external 💢 above the head while the rage state is active."""
-
-        if self._mode != Activity.RAGE.value:
-            return
-        hx, hy, hw, _hh = self.config.head_rect
-        size = max(18, int(self._pet_w * 0.16))
-        x = self._side + (hx + hw / 2.0) * self._pet_w
-        y = self._top_space + (hy - 0.025) * self._pet_h
-        bob = math.sin((now - self._rage_started) * 7.0) * 3.0
-        painter.save()
-        painter.setFont(emoji_font(size))
-        painter.setPen(QColor(120, 28, 38))
-        painter.drawText(
-            QRectF(x - size, y - size + bob, size * 2, size * 2),
-            Qt.AlignmentFlag.AlignCenter,
-            "💢",
-        )
-        painter.restore()
-
-    def _draw_pivoted(
-        self,
-        painter: QPainter,
-        pixmap: QPixmap,
-        pivot_name: str,
-        angle: float,
-        scale_y: float = 1.0,
-    ) -> None:
-        """Draw one limb/torso layer rotated around its joint."""
-
-        if pixmap.isNull():
-            return
-        px, py = self.config.pivot(pivot_name)
-        px *= self._cw
-        py *= self._ch
-        painter.save()
-        painter.translate(px, py)
-        painter.rotate(angle)
-        if abs(scale_y - 1.0) > 0.0005:
-            painter.scale(1.0, scale_y)
-        painter.translate(-px, -py)
-        painter.drawPixmap(0, 0, pixmap)
-        painter.restore()
-
-    def _paint_rig_body(self, painter: QPainter, pose: RigPose) -> None:
-        """Paint the five articulated layers with their joint angles."""
-
-        breath = 1.0 + pose.breath * 0.012
-        self._draw_pivoted(painter, self.assets.part_pixmap("leg_left"), "leg_left", pose.leg_left)
-        self._draw_pivoted(painter, self.assets.part_pixmap("leg_right"), "leg_right", pose.leg_right)
-        self._draw_pivoted(painter, self.assets.part_pixmap("arm_left"), "arm_left", pose.arm_left)
-        self._draw_pivoted(painter, self.assets.part_pixmap("arm_right"), "arm_right", pose.arm_right)
-        self._draw_pivoted(
-            painter,
-            self.assets.part_pixmap("torso"),
-            "torso",
-            pose.torso_twist,
-            scale_y=breath,
-        )
-        # Only hand-held accessories are painted with the body.  There is no
-        # torso garment layer any more, so a non-standard silhouette cannot
-        # sprout a misplaced clothing rectangle.
-        self.assets.draw_body_accessories(painter, self._accessories)
-
-    def _paint_book(self, painter: QPainter) -> None:
-        if self.assets.prop("book").isNull():
-            return
-        sway = math.sin(time.monotonic() * 2.3) * 1.5
-        # The book is also a socket-mounted PNG; no hard-coded book geometry.
-        self.assets.draw_prop(painter, "book", rotation=-3 + sway)
-
-    def _paint_held_food(self, painter: QPainter) -> None:
-        progress = min(
-            1.0,
-            max(
-                0.0,
-                (time.monotonic() - self._eat_started)
-                / max(0.1, self._eat_end - self._eat_started),
-            ),
-        )
-        if progress >= 0.78:
-            return
-        pixmap = self._food_pixmap
-        if pixmap is None or pixmap.isNull():
-            return
-        wobble = math.sin(progress * math.tau * 4) * 3.0
-        angle = -12 + progress * 20 + wobble
-        scale = 1.0 + 0.04 * math.sin(progress * math.tau * 3) - 0.30 * progress
-        # The mouth socket owns the position; this only animates the bite.
-        self.assets.draw_food(
-            painter,
-            pixmap,
-            self._food_item,
-            scale=scale,
-            rotation=angle,
-        )
-
     def paintEvent(self, event) -> None:  # noqa: N802, ANN001
         now = time.monotonic()
         painter = QPainter(self)
@@ -2254,250 +2216,34 @@ class PetWindow(QWidget):
             | QPainter.RenderHint.TextAntialiasing
             | QPainter.RenderHint.SmoothPixmapTransform
         )
-        # Wipe the whole backing store to full transparency first.  Without
-        # this an old frame can survive behind the sprite, which on some
-        # drivers shows up as a faint tinted rectangle around the character.
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        if not self._godot_active and self._web3d is None:
-            self._paint_character(painter, now)
-        self._paint_sweat_drop(painter, now)
+        self._renderer.paint_2d(painter, self, now)
+        self._overlays.paint_sweat_drop(painter, self, now)
         if self._mode == Activity.RAGE.value:
-            self._paint_rage_mark(painter, now)
+            self._overlays.paint_rage_mark(painter, self, now)
         else:
-            self._paint_combo_mark(painter, now)
-        self._paint_particles(painter)
+            self._overlays.paint_combo_mark(painter, self, now)
+        self._overlays.paint_particles(painter, self._particles)
+        self._overlays.paint_pomodoro_badge(painter, self, now)
         if self._drop_hover:
-            self._paint_drop_hint(painter)
-        self._paint_bubble(painter, now)
+            self._overlays.paint_drop_hint(painter, self)
+        self._overlays.paint_bubble(painter, self, now)
         painter.end()
-
-    def _paint_sweat_drop(self, painter: QPainter, now: float) -> None:
-        """Paint a small ambient sweat drop above the head.
-
-        This is deliberately outside the character texture: the held/panicked
-        expression is communicated by an accessory-like overlay, never by
-        painting fake eyes or a mouth onto ``head.png``.
-        """
-
-        if self._sweat_alpha <= 0.01:
-            return
-        path = self.catalog.sweat_file
-        pixmap = self.common.pixmap(path)
-        if pixmap.isNull():
-            return
-        hx, hy, hw, _hh = self.config.head_rect
-        x = self._side + (hx + hw * 0.94) * self._pet_w
-        y = self._top_space + (hy - 0.035) * self._pet_h
-        bob = math.sin(now * 5.4) * 2.2
-        size = max(12.0, self._pet_w * 0.105)
-        painter.save()
-        painter.setOpacity(self._sweat_alpha)
-        painter.translate(x, y + bob)
-        painter.rotate(12.0 + math.sin(now * 3.1) * 3.0)
-        painter.drawPixmap(
-            QRectF(-size / 2.0, -size / 2.0, size, size),
-            pixmap,
-            QRectF(pixmap.rect()),
-        )
-        painter.restore()
-
-    def _paint_particles(self, painter: QPainter) -> None:
-        for particle in self._particles:
-            opacity = max(0.0, min(1.0, particle.life / max(0.01, particle.max_life)))
-            painter.save()
-            painter.setOpacity(opacity)
-            painter.setPen(Qt.PenStyle.NoPen)
-            if particle.kind == "heart":
-                self._draw_heart(painter, particle.x, particle.y, particle.size, particle.colour)
-            elif particle.kind == "sparkle":
-                self._draw_sparkle(painter, particle.x, particle.y, particle.size, particle.colour)
-            elif particle.kind == "zzz":
-                painter.setFont(emoji_font(max(10, int(particle.size))))
-                painter.setPen(particle.colour)
-                painter.drawText(
-                    QRectF(
-                        particle.x - particle.size * 0.9,
-                        particle.y - particle.size * 0.9,
-                        particle.size * 1.8,
-                        particle.size * 1.8,
-                    ),
-                    Qt.AlignmentFlag.AlignCenter,
-                    particle.text or "💤",
-                )
-            elif particle.kind == "crumb":
-                painter.setBrush(particle.colour)
-                painter.drawEllipse(QPointF(particle.x, particle.y), particle.size, particle.size * 0.82)
-            elif particle.kind == "dust":
-                painter.setBrush(particle.colour)
-                painter.drawEllipse(QPointF(particle.x, particle.y), particle.size, particle.size * 0.6)
-            painter.restore()
-
-    @staticmethod
-    def _draw_heart(painter: QPainter, cx: float, cy: float, size: float, colour: QColor) -> None:
-        path = QPainterPath()
-        for i in range(49):
-            t = math.tau * i / 48
-            x = 16 * math.sin(t) ** 3
-            y = -(13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t))
-            px = cx + x * size / 32
-            py = cy + y * size / 32
-            if i == 0:
-                path.moveTo(px, py)
-            else:
-                path.lineTo(px, py)
-        path.closeSubpath()
-        painter.setBrush(colour)
-        painter.drawPath(path)
-
-    @staticmethod
-    def _draw_sparkle(painter: QPainter, cx: float, cy: float, size: float, colour: QColor) -> None:
-        path = QPainterPath()
-        path.moveTo(cx, cy - size)
-        path.quadTo(cx + size * 0.18, cy - size * 0.18, cx + size, cy)
-        path.quadTo(cx + size * 0.18, cy + size * 0.18, cx, cy + size)
-        path.quadTo(cx - size * 0.18, cy + size * 0.18, cx - size, cy)
-        path.quadTo(cx - size * 0.18, cy - size * 0.18, cx, cy - size)
-        painter.setBrush(colour)
-        painter.drawPath(path)
-
-    def _paint_drop_hint(self, painter: QPainter) -> None:
-        cx = self._side + self._pet_w / 2
-        cy = self._top_space + self._pet_h * 0.44
-        radius = self._pet_w * 0.38
-        painter.save()
-        pen = QPen(QColor(self.config.accent), 3.0, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap)
-        pen.setDashPattern([5.0, 5.0])
-        painter.setPen(pen)
-        painter.setBrush(QColor(255, 255, 255, 16))
-        painter.drawEllipse(QPointF(cx, cy), radius, radius * 0.85)
-        label_rect = QRectF(cx - 66, cy - 14, 132, 28)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(55, 45, 56, 205))
-        painter.drawRoundedRect(label_rect, 14, 14)
-        painter.setPen(QColor(255, 250, 241))
-        painter.setFont(font(10, QFont.Weight.DemiBold))
-        painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, "松手投喂")
-        painter.restore()
-
-    @staticmethod
-    def _wrap_bubble_text(text: str, fm: QFontMetricsF, max_width: float) -> list[str]:
-        """Greedy character wrap that behaves for both CJK and Latin text."""
-
-        lines: list[str] = []
-        for paragraph in str(text).splitlines() or [""]:
-            paragraph = paragraph.rstrip()
-            if not paragraph:
-                lines.append("")
-                continue
-            current = ""
-            for ch in paragraph:
-                candidate = current + ch
-                if current and fm.horizontalAdvance(candidate) > max_width:
-                    cut = current.rfind(" ")
-                    if cut >= max(1, len(current) // 3):
-                        lines.append(current[:cut].rstrip())
-                        current = current[cut + 1 :] + ch
-                    else:
-                        lines.append(current.rstrip())
-                        current = ch.lstrip()
-                else:
-                    current = candidate
-            if current:
-                lines.append(current)
-        if not lines:
-            return [""]
-        if len(lines) > 5:
-            lines = lines[:5]
-            last = lines[-1]
-            while last and fm.horizontalAdvance(last + "…") > max_width:
-                last = last[:-1]
-            lines[-1] = last.rstrip() + "…"
-        return lines
-
-    def _bubble_metrics(self, text: str) -> tuple[list[str], QFont, float, float]:
-        max_text_width = max(118.0, min(282.0, self.width() - 66.0))
-        chosen_lines: list[str] = [text]
-        chosen_font = font(10.6, QFont.Weight.Medium)
-        chosen_fm = QFontMetricsF(chosen_font)
-        for size in (10.6, 10.0, 9.4, 8.8):
-            candidate = font(size, QFont.Weight.Medium)
-            metrics = QFontMetricsF(candidate)
-            lines = self._wrap_bubble_text(text, metrics, max_text_width)
-            height = metrics.lineSpacing() * len(lines) + 26.0
-            chosen_lines, chosen_font, chosen_fm = lines, candidate, metrics
-            if height <= self._top_space - 20:
-                break
-        content_width = max((chosen_fm.horizontalAdvance(line) for line in chosen_lines), default=52.0)
-        bubble_w = min(self.width() - 24.0, max(112.0, content_width + 42.0))
-        bubble_h = chosen_fm.lineSpacing() * len(chosen_lines) + 26.0
-        return chosen_lines, chosen_font, bubble_w, bubble_h
-
-    def _paint_bubble(self, painter: QPainter, now: float) -> None:
-        bubble = self._bubble
-        if not bubble:
-            return
-        alpha = bubble.alpha(now)
-        if alpha <= 0.01:
-            return
-        elapsed = now - bubble.born
-        lines, bfont, bubble_w, bubble_h = self._bubble_metrics(bubble.text)
-        fm = QFontMetricsF(bfont)
-        bx = (self.width() - bubble_w) / 2
-        by = max(5.0, self._top_space - 17.0 - bubble_h)
-        tail_x = max(bx + 27, min(bx + bubble_w - 27, self._side + self._pet_w / 2 + 2))
-        top = max(4.0, by)
-        tail_length = max(9.0, min(20.0, self._top_space - 4 - (top + bubble_h)))
-        body = QPainterPath()
-        body.addRoundedRect(QRectF(bx, top, bubble_w, bubble_h), 15, 15)
-        tail = QPainterPath()
-        tail.moveTo(tail_x - 9, top + bubble_h - 1.5)
-        tail.lineTo(tail_x, top + bubble_h + tail_length)
-        tail.lineTo(tail_x + 9, top + bubble_h - 1.5)
-        tail.closeSubpath()
-        comic = body.united(tail)
-
-        intro = min(1.0, elapsed / 0.16)
-        scale = 0.86 + 0.14 * intro
-        # An ease-out pop anchored near the tail, so it "comes out" of the head.
-        anchor_x, anchor_y = tail_x, top + bubble_h + tail_length
-        painter.save()
-        painter.setOpacity(alpha)
-        painter.translate(anchor_x, anchor_y)
-        painter.scale(scale, scale)
-        painter.translate(-anchor_x, -anchor_y)
-
-        # Crisp manga outline, no drop shadow: the bubble itself has to look
-        # like ink on paper, not like another translucent window.
-        painter.setPen(
-            QPen(
-                QColor(57, 47, 58, 255),
-                2.2,
-                Qt.PenStyle.SolidLine,
-                Qt.PenCapStyle.RoundCap,
-                Qt.PenJoinStyle.RoundJoin,
-            )
-        )
-        painter.setBrush(QColor(255, 253, 247, 248))
-        painter.drawPath(comic)
-
-        # accent tab
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self.config.accent))
-        painter.drawRoundedRect(QRectF(bx + 12, top + 13, 4.0, max(12.0, bubble_h - 26)), 2, 2)
-        painter.setFont(bfont)
-        painter.setPen(QColor(56, 48, 59))
-        text_x = bx + 25
-        baseline = top + 13 + fm.ascent()
-        for line in lines:
-            painter.drawText(QPointF(text_x, baseline), line)
-            baseline += fm.lineSpacing()
-        painter.restore()
 
     # ------------------------------------------------------------------
     # mouse interaction
     # ------------------------------------------------------------------
+    def _set_cursor_shape(self, shape: Qt.CursorShape | None) -> None:
+        if shape == self._last_cursor_shape:
+            return
+        self._last_cursor_shape = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
+
     def _head_path_hit(self, local: QPointF) -> bool:
         hx, hy, hw, hh = self.config.head_rect
         dx = (local.x() - self._side) / self._pet_w
@@ -2520,6 +2266,28 @@ class PetWindow(QWidget):
         dy = (local.y() - self._top_space) / self._pet_h
         return bx - 0.02 <= dx <= bx + bw + 0.02 and by - 0.01 <= dy <= by + bh + 0.02
 
+    def _classify_hit_zone(self, local: QPointF) -> tuple[str, int]:
+        """Classify a local point into ``head_top`` / ``cheek`` / ``belly`` / ``body`` + side."""
+        dx = (local.x() - self._side) / max(1.0, float(self._pet_w))
+        if self._facing < 0:
+            dx = 1.0 - dx
+        dy = (local.y() - self._top_space) / max(1.0, float(self._pet_h))
+        if self._head_path_hit(local):
+            hx, hy, hw, hh = self.config.head_rect
+            rel_y = (dy - hy) / max(0.01, hh)
+            side = 1 if dx >= (hx + hw * 0.5) else -1
+            if rel_y < 0.38:
+                return "head_top", side
+            return "cheek", side
+        if self._body_hit(local):
+            bx, by, bw, bh = self.config.body_rect
+            rel_y = (dy - by) / max(0.01, bh)
+            side = 1 if dx >= (bx + bw * 0.5) else -1
+            if rel_y < 0.55:
+                return "belly", side
+            return "body", side
+        return "", 1
+
     def _valid_press_point(self, local: QPointF) -> bool:
         return self._head_path_hit(local) or self._body_hit(local)
 
@@ -2538,48 +2306,37 @@ class PetWindow(QWidget):
                 self._hwnd = win32.pet_window_handle(self)
             if not self._hwnd:
                 return
-        if self._pressed or self._dragging or self._menu_open:
-            should_pass = False
-        elif self._drop_hover:
+        local = QPointF(self.mapFromGlobal(QCursor.pos()))
+        if self._pressed or self._dragging or self._menu_open or self._drop_hover:
             should_pass = False
         else:
-            local = QPointF(self.mapFromGlobal(QCursor.pos()))
             should_pass = not self._interactive_local(local)
         if should_pass != self._pass_through or initial:
             win32.set_click_through(self._hwnd, should_pass)
             self._pass_through = should_pass
-        if not should_pass and not self._dragging:
-            local = QPointF(self.mapFromGlobal(QCursor.pos()))
-            if self._head_path_hit(local):
-                self.setCursor(Qt.CursorShape.OpenHandCursor)
-            elif self._body_hit(local):
-                self.setCursor(Qt.CursorShape.OpenHandCursor)
-            else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
-        elif self._dragging:
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        if self._dragging:
+            self._set_cursor_shape(Qt.CursorShape.ClosedHandCursor)
+        elif not should_pass and (self._head_path_hit(local) or self._body_hit(local)):
+            self._set_cursor_shape(Qt.CursorShape.OpenHandCursor)
         else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self._set_cursor_shape(Qt.CursorShape.ArrowCursor)
 
     def enterEvent(self, event) -> None:  # noqa: N802, ANN001
         self._hover = True
         if self._mode in {Activity.WALK.value, Activity.SIT.value}:
-            # Hover is an interaction too: abort the current hop/rest at once.
             self._interrupt_autonomy()
         if not self._dragging:
-            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._set_cursor_shape(Qt.CursorShape.OpenHandCursor)
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802, ANN001
         self._hover = False
         if not self._pressed:
-            self.unsetCursor()
+            self._set_cursor_shape(None)
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
-            # Right-clicks are handled in contextMenuEvent; this avoids opening
-            # the popup twice on platforms that synthesise both events.
             super().mousePressEvent(event)
             return
         if not self._valid_press_point(event.position()):
@@ -2587,8 +2344,6 @@ class PetWindow(QWidget):
             return
         self.activate()
         self._interacted = True
-        # Pressing on the pet is an immediate priority break: stop wandering
-        # or sitting before a drag or poke is interpreted.
         self._interrupt_autonomy()
         self._press_global = event.globalPosition()
         self._press_local = event.position()
@@ -2605,7 +2360,7 @@ class PetWindow(QWidget):
         if self._woke_on_press:
             self.wake_up(by_user=True)
             self._woke_on_press = True
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._set_cursor_shape(Qt.CursorShape.ClosedHandCursor)
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -2613,9 +2368,9 @@ class PetWindow(QWidget):
             if not self._dragging:
                 local = event.position()
                 if self._head_path_hit(local) or self._body_hit(local):
-                    self.setCursor(Qt.CursorShape.OpenHandCursor)
+                    self._set_cursor_shape(Qt.CursorShape.OpenHandCursor)
                 else:
-                    self.unsetCursor()
+                    self._set_cursor_shape(None)
             super().mouseMoveEvent(event)
             return
         global_pos = event.globalPosition()
@@ -2639,15 +2394,15 @@ class PetWindow(QWidget):
             new_y = global_pos.y() - self._drag_offset.y()
             new_x, new_y = self._clamp_drag_position(new_x, new_y)
             self._x, self._y = new_x, new_y
-            # Kept for the legacy body tilt and for the drop physics.
             self._vx = self._pointer_vx * 0.12
             self._vy = self._pointer_vy * 0.12
             self.move(round(self._x), round(self._y))
             self._drag_samples.append((time.monotonic(), global_pos))
             if len(self._drag_samples) > 8:
                 del self._drag_samples[0]
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self.update()
+            self._set_cursor_shape(Qt.CursorShape.ClosedHandCursor)
+            if not self._renderer.is_3d or self._has_qt_overlay(now):
+                self.update()
         event.accept()
 
     def _begin_drag(self) -> None:
@@ -2659,7 +2414,7 @@ class PetWindow(QWidget):
         self._food_item = None
         self._set_mode(Activity.DRAG.value)
         self._start_sweat()
-        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._set_cursor_shape(Qt.CursorShape.ClosedHandCursor)
         if self._rng.random() < 0.62:
             self.say(self.config.pick_line("drag"), priority=1, voice_kind="poke")
         self._play_sfx("whoosh")
@@ -2675,10 +2430,16 @@ class PetWindow(QWidget):
             self._release_with_physics()
         elif self._pressed:
             if not woke and self._valid_press_point(local):
-                if self._head_path_hit(local):
-                    self.poke()
+                zone, side = self._classify_hit_zone(local)
+                if zone == "head_top":
+                    self.pat_head_top(side)
+                elif zone == "cheek":
+                    self.poke(zone="cheek", side=side)
+                elif zone == "belly":
+                    self.poke_belly(side)
                 else:
                     self._interacted = True
+                    self._trigger_zone_feedback("body", side)
                     self.model.pulse(Expression.HAPPY.value, 0.6)
                     self._spawn_sparkles(1)
                     if not self._register_click():
@@ -2688,7 +2449,9 @@ class PetWindow(QWidget):
         self._woke_on_press = False
         self._set_click_through(False)
         self._poll_click_through()
-        self.setCursor(Qt.CursorShape.OpenHandCursor if self._valid_press_point(local) else Qt.CursorShape.ArrowCursor)
+        self._set_cursor_shape(
+            Qt.CursorShape.OpenHandCursor if self._valid_press_point(local) else Qt.CursorShape.ArrowCursor
+        )
         event.accept()
 
     def _release_with_physics(self) -> None:
@@ -2706,7 +2469,6 @@ class PetWindow(QWidget):
         self._vx = vx * 0.7
         self._vy = min(700.0, max(-200.0, vy * 0.6))
         self._perch_hwnd = 0
-        # If dropped gently right onto a visible window's top edge, perch immediately!
         if abs(vx) < 420 and abs(vy) < 420:
             feet_x = self._x + self._side + self._pet_w / 2.0
             feet_y = self._y + self._top_space + self._pet_h
@@ -2731,9 +2493,9 @@ class PetWindow(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        # A double-click is simply two pokes; avoid generating a drag start.
+        # Forward rapid second click to mousePressEvent so 3-click combos never drop click #2.
         if event.button() == Qt.MouseButton.LeftButton:
-            event.accept()
+            self.mousePressEvent(event)
             return
         super().mouseDoubleClickEvent(event)
 
@@ -2822,7 +2584,10 @@ class PetWindow(QWidget):
             if mime.hasText():
                 snippet = mime.text().strip().replace("\n", " ")[:30]
                 self.activate()
-                self.say(f"「{snippet}」……这串文字有点硌牙。" if snippet else "空的？你让我吃空气？", priority=2)
+                self.say(
+                    f"「{snippet}」……这串文字有点硌牙。" if snippet else "空的？你让我吃空气？",
+                    priority=2,
+                )
                 self._spawn_sparkles(2)
                 event.acceptProposedAction()
             else:

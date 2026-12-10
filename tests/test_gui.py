@@ -111,14 +111,6 @@ class GuiSmokeTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # rendering / head regression
     # ------------------------------------------------------------------
-    def test_godot_renderer_is_optional_and_degrades_cleanly(self) -> None:
-        window = self.make_window(0)
-        # Simulate a machine without Godot; the normal PyQt renderer remains.
-        with mock.patch("petapp.godot_bridge.find_godot", return_value=None):
-            self.assertFalse(window.enable_godot_renderer())
-        self.assertIsNone(window._godot_bridge)
-        window._sync_godot_renderer()  # no-op must not raise
-
     def test_window_can_render_and_default_head_is_visible(self) -> None:
         window = self.make_window()
         pixmap = QPixmap(window.size())
@@ -826,7 +818,7 @@ class GuiSmokeTests(unittest.TestCase):
             try:
                 self.assertIn("导入新角色", dialog._import_button.text())
                 self.assertEqual(len(dialog._cards), len(self.characters))
-                self.assertEqual(dialog._nav.count(), 4)
+                self.assertEqual(dialog._nav.count(), 5)
                 dialog._nav.setCurrentRow(1)
                 self.assertEqual(dialog._pages.currentIndex(), 1)
                 dialog._nav.setCurrentRow(2)

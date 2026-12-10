@@ -21,6 +21,7 @@ class TrayController:
         self.icon.setToolTip("桌面宠物 Deskling")
         self.menu = QMenu()
         self.menu.setToolTipsVisible(True)
+        self._submenus: list[QMenu] = []
         self.icon.setContextMenu(self.menu)
         self.menu.aboutToShow.connect(self._rebuild_menu)
         self.icon.activated.connect(self._on_activated)
@@ -85,8 +86,18 @@ class TrayController:
                 action.triggered.connect(lambda _=False: callback())
         return action
 
+    def _new_submenu(self, title: str) -> QMenu:
+        submenu = QMenu(title, self.menu)
+        submenu.setToolTipsVisible(True)
+        self._submenus.append(submenu)
+        return submenu
+
     def _rebuild_menu(self) -> None:
+        for submenu in self._submenus:
+            submenu.deleteLater()
+        self._submenus.clear()
         self.menu.clear()
+
         count = len(self.manager.windows)
         header = self._action(f"桌面宠物 · 已召唤 {count} 位")
         header.setEnabled(False)
@@ -105,8 +116,7 @@ class TrayController:
             self.menu.addAction(self._action("召唤一位同学", self.manager.start))
         self.menu.addAction(self._action("⚙️ 偏好设置…", self.manager.show_settings))
 
-        summon_menu = QMenu("召唤同学到桌面", self.menu)
-        summon_menu.setToolTipsVisible(True)
+        summon_menu = self._new_submenu("召唤同学到桌面")
         if not self.manager.characters:
             empty = summon_menu.addAction("没有可用角色")
             empty.setEnabled(False)
@@ -132,8 +142,7 @@ class TrayController:
                 summon_menu.addAction(action)
         self.menu.addMenu(summon_menu)
 
-        switch_menu = QMenu("切换宿主", self.menu)
-        switch_menu.setToolTipsVisible(True)
+        switch_menu = self._new_submenu("切换宿主")
         if count == 0:
             empty = switch_menu.addAction("桌面上还没有人")
             empty.setEnabled(False)
@@ -157,8 +166,7 @@ class TrayController:
 
         self.menu.addSeparator()
 
-        feed_menu = QMenu("全员开饭", self.menu)
-        feed_menu.setToolTipsVisible(True)
+        feed_menu = self._new_submenu("全员开饭")
         if self.manager.catalog.foods:
             for food in self.manager.catalog.foods.values():
                 action = QAction(self.manager.common.food_icon(food), food.name, feed_menu)
@@ -182,14 +190,51 @@ class TrayController:
         wake.setEnabled(any(window.sleeping for window in self.manager.windows))
         self.menu.addAction(wake)
 
+        pomo_today = self.manager.settings.today_pomodoro_count()
+        pomo_title = f"🍅 全员番茄钟（今日 {pomo_today} 个）" if pomo_today > 0 else "🍅 全员番茄钟"
+        pomo_menu = self._new_submenu(pomo_title)
+        any_studying = any(w.mode == "study" for w in self.manager.windows)
+        for label, mins in (
+            ("🍅 25 分钟标准番茄钟", 25.0),
+            ("⚡ 15 分钟轻专注", 15.0),
+            ("🔥 45 分钟深度专注", 45.0),
+        ):
+            act = QAction(label, pomo_menu)
+            act.setEnabled(count > 0)
+            act.triggered.connect(lambda _=False, m=mins: self.manager.start_pomodoro_all(m))
+            pomo_menu.addAction(act)
+        if any_studying:
+            pomo_menu.addSeparator()
+            stop_act = QAction("结束全员番茄钟", pomo_menu)
+            stop_act.triggered.connect(lambda _=False: self.manager.stop_pomodoro_all())
+            pomo_menu.addAction(stop_act)
+        self.menu.addMenu(pomo_menu)
+
         self.menu.addSeparator()
 
+        social = self._action(
+            "🤝 多宠同屏社交",
+            self.manager.set_social_enabled,
+            checkable=True,
+            checked=self.manager.settings.social_enabled,
+            tooltip="两只桌宠在桌面走近时自动互相打招呼、挥手互动。",
+        )
+        self.menu.addAction(social)
+        tts = self._action(
+            "🗣️ 真人语音朗读 (TTS)",
+            self.manager.set_tts_enabled,
+            checkable=True,
+            checked=self.manager.settings.tts_enabled,
+            enabled=self.manager.audio.tts_available,
+            tooltip="使用微软 Edge 神经真人声线（断网回退本机语音）朗读台词，并实时驱动 3D / 2.5D 口型同步。",
+        )
+        self.menu.addAction(tts)
         mischief = self._action(
             "恶作剧模式",
             self.manager.set_mischief_enabled,
             checkable=True,
             checked=self.manager.settings.mischief_enabled,
-            tooltip="允许暴走时放大遮挡、贴纸条和抢鼠标。抢鼠标最多约 3 秒，按 Esc 可中断。",
+            tooltip="默认关闭。开启后暴走时会触发大头遮挡、便签贴纸条和抢鼠标（最多约 2.5 秒，按 Esc 可立即中止）。",
         )
         self.menu.addAction(mischief)
         watch = self._action(

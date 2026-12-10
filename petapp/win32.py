@@ -37,10 +37,6 @@ if IS_WINDOWS:
     SWP_FRAMECHANGED = 0x0020
     HWND_TOPMOST = wintypes.HWND(-1)
 
-    # DWM window attributes. Windows 11 decorates every top-level window with
-    # a rounded corner, a hairline border and a soft drop shadow unless it is
-    # told not to; on a per-pixel transparent pet window that decoration is
-    # exactly the "dark rounded slab" people notice behind the character.
     DWMWA_TRANSITIONS_FORCEDISABLED = 3
     DWMWA_WINDOW_CORNER_PREFERENCE = 33
     DWMWA_BORDER_COLOR = 34
@@ -57,6 +53,14 @@ if IS_WINDOWS:
     ]
     _dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
 
+    _dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
     try:
         _get_long = _user32.GetWindowLongPtrW
         _set_long = _user32.SetWindowLongPtrW
@@ -72,6 +76,8 @@ if IS_WINDOWS:
         _set_long.restype = ctypes.c_long
         _set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
 
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
     _user32.SetWindowPos.argtypes = [
         wintypes.HWND,
         wintypes.HWND,
@@ -82,12 +88,50 @@ if IS_WINDOWS:
         ctypes.c_uint,
     ]
     _user32.SetWindowPos.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = wintypes.HWND
     _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
     _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
+
+    # Complete 64-bit-safe signatures for window enumeration & perching APIs
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetClassNameW.restype = ctypes.c_int
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+
+    _get_dpi_for_window = getattr(_user32, "GetDpiForWindow", None)
+    if _get_dpi_for_window is not None:
+        _get_dpi_for_window.argtypes = [wintypes.HWND]
+        _get_dpi_for_window.restype = wintypes.UINT
+
+    MONITOR_DEFAULTTONEAREST = 2
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
 
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -131,16 +175,7 @@ def style_pet_window(hwnd: int, no_activate: bool = True) -> None:
 
 
 def strip_window_frame(hwnd: int) -> bool:
-    """Remove every piece of OS window decoration around a transparent pet.
-
-    Windows 11 draws a rounded corner, a 1px accent border and a soft shadow
-    around top-level windows.  On top of a dark wallpaper the shadow reads as
-    a semi-transparent dark plate and the border as a rounded rectangle around
-    the character.  This asks DWM to stop decorating the window, so only the
-    sprite itself remains on screen.
-
-    Returns True when at least one attribute was accepted by the system.
-    """
+    """Remove every piece of OS window decoration around a transparent pet."""
 
     if not IS_WINDOWS or not hwnd:
         return False
@@ -192,7 +227,7 @@ def set_click_through(hwnd: int, enabled: bool) -> bool:
 def place_topmost(hwnd: int, activate: bool = False) -> None:
     if not IS_WINDOWS or not hwnd:
         return
-    flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    flags = SWP_NOSIZE | SWP_NOMOVE
     if not activate:
         flags |= SWP_NOACTIVATE
     try:
@@ -256,9 +291,42 @@ def pet_window_handle(window: "PetWindow") -> int:
     """Safely retrieve the native HWND for a Qt widget."""
 
     try:
-        return _hwnd_value(window.winId())
+        return _hwnd_value(int(window.winId()))
     except Exception:
         return 0
+
+
+def window_dpi_scale(hwnd: int) -> float:
+    """Return the DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0) of a Win32 window."""
+
+    if not IS_WINDOWS or not hwnd or _get_dpi_for_window is None:
+        return 1.0
+    try:
+        dpi = int(_get_dpi_for_window(wintypes.HWND(hwnd)))
+        if dpi >= 96:
+            return dpi / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def monitor_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return the physical pixel rectangle of the monitor hosting ``hwnd``."""
+
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        hmon = _user32.MonitorFromWindow(wintypes.HWND(hwnd), MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        r = info.rcMonitor
+        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        return None
 
 
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
@@ -277,25 +345,25 @@ def _dwm_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     if not IS_WINDOWS or not hwnd:
         return None
     try:
-        dwmapi = ctypes.windll.dwmapi
+        handle = wintypes.HWND(hwnd)
         cloaked = ctypes.c_int(0)
-        dwmapi.DwmGetWindowAttribute(
-            wintypes.HWND(hwnd),
-            ctypes.c_uint(_DWMWA_CLOAKED),
+        _dwmapi.DwmGetWindowAttribute(
+            handle,
+            wintypes.DWORD(_DWMWA_CLOAKED),
             ctypes.byref(cloaked),
             ctypes.sizeof(cloaked),
         )
         if cloaked.value != 0:
             return None
         rect = wintypes.RECT()
-        res = dwmapi.DwmGetWindowAttribute(
-            wintypes.HWND(hwnd),
-            ctypes.c_uint(_DWMWA_EXTENDED_FRAME_BOUNDS),
+        res = _dwmapi.DwmGetWindowAttribute(
+            handle,
+            wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS),
             ctypes.byref(rect),
             ctypes.sizeof(rect),
         )
         if res != 0:
-            if not _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            if not _user32.GetWindowRect(handle, ctypes.byref(rect)):
                 return None
         return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
     except Exception:
@@ -304,6 +372,7 @@ def _dwm_rect(hwnd: int) -> tuple[int, int, int, int] | None:
 
 def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Return (left, top, right, bottom) in physical pixels if window is visible and not minimized."""
+
     if not IS_WINDOWS or not hwnd:
         return None
     try:
@@ -321,39 +390,42 @@ def visible_window_perches(exclude_hwnds: set[int] | None = None) -> list[tuple[
     Returns a list of ``(hwnd, left, top, right, bottom)`` in physical pixels,
     suitable for Desktop-Mate-style window top-edge perching.
     """
+
     if not IS_WINDOWS:
         return []
     exclude = exclude_hwnds or set()
     results: list[tuple[int, int, int, int, int]] = []
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd_raw: int, _lparam: int) -> bool:
-        hwnd = int(hwnd_raw)
-        if hwnd in exclude:
-            return True
-        if not _user32.IsWindowVisible(hwnd_raw) or _user32.IsIconic(hwnd_raw):
-            return True
-        # Skip tool windows / overlays
-        ex_style = _get_long(hwnd, GWL_EXSTYLE)
-        if ex_style & WS_EX_TOOLWINDOW:
-            return True
-        cls_buf = ctypes.create_unicode_buffer(128)
-        _user32.GetClassNameW(hwnd_raw, cls_buf, 128)
-        if cls_buf.value in _SKIP_CLASSES:
-            return True
-        if _user32.GetWindowTextLengthW(hwnd_raw) <= 0:
-            return True
-        rect = _dwm_rect(hwnd)
-        if rect is None:
-            return True
-        left, top, right, bottom = rect
-        if (right - left) < 220 or (bottom - top) < 120 or top < 24:
-            return True
-        results.append((hwnd, left, top, right, bottom))
+        try:
+            hwnd = int(hwnd_raw)
+            if not hwnd or hwnd in exclude:
+                return True
+            h = wintypes.HWND(hwnd)
+            if not _user32.IsWindowVisible(h) or _user32.IsIconic(h):
+                return True
+            ex_style = _get_long(h, GWL_EXSTYLE)
+            if ex_style & WS_EX_TOOLWINDOW:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            _user32.GetClassNameW(h, cls_buf, 128)
+            if cls_buf.value in _SKIP_CLASSES:
+                return True
+            if _user32.GetWindowTextLengthW(h) <= 0:
+                return True
+            rect = _dwm_rect(hwnd)
+            if rect is None:
+                return True
+            left, top, right, bottom = rect
+            if (right - left) < 220 or (bottom - top) < 120:
+                return True
+            results.append((hwnd, left, top, right, bottom))
+        except Exception:
+            log.debug("visible_window_perches callback skipped a window", exc_info=True)
         return True
 
     try:
-        _user32.EnumWindows(enum_proc(_callback), 0)
+        _user32.EnumWindows(_WNDENUMPROC(_callback), 0)
     except Exception as exc:
         log.debug("visible_window_perches failed: %s", exc)
     return results
