@@ -1,4 +1,4 @@
 """Deskling — a tiny PyQt6 desktop roommate."""
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 __app_name__ = "桌面宠物 Deskling"

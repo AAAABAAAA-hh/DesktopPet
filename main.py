@@ -88,8 +88,9 @@ except ImportError as exc:  # pragma: no cover - friendly first-run error
     print(f"详细错误：{exc}", file=sys.stderr)
     raise SystemExit(1) from exc
 
-from petapp import __app_name__, __version__
+from petapp import __app_name__, __version__, desktop_app
 from petapp.config import Catalog, Settings, load_characters
+from petapp.dialogs.welcome_dialog import FirstRunSetupDialog
 from petapp.manager import PetManager
 from petapp.paths import (
     CATALOG_FILE,
@@ -234,6 +235,22 @@ def main(argv: list[str] | None = None) -> int:
 
         settings = Settings.load(SETTINGS_FILE)
         first_run = settings.first_run
+        platform_name = (QGuiApplication.platformName() or "").lower()
+        if first_run and args.quit_after <= 0 and platform_name not in {"offscreen", "minimal", "minimalegl"}:
+            wizard = FirstRunSetupDialog(characters, settings, app.windowIcon())
+            if wizard.exec() == FirstRunSetupDialog.DialogCode.Accepted:
+                chosen = wizard.choices()
+                if chosen.starter_slug:
+                    settings.last_character = chosen.starter_slug
+                settings.tts_enabled = chosen.tts_enabled
+                settings.music_dance_enabled = chosen.music_dance_enabled
+                settings.social_enabled = chosen.social_enabled
+                settings.health_reminder_enabled = chosen.health_reminder_enabled
+                if chosen.create_shortcuts:
+                    desktop_app.create_app_shortcuts(desktop=True, start_menu=True)
+                desktop_app.set_autostart_enabled(chosen.autostart)
+            settings.first_run = False
+            settings.save(SETTINGS_FILE)
         manager = PetManager(app, characters, catalog, settings, SETTINGS_FILE)
         tray = TrayController(manager)
         manager.attach_tray(tray)

@@ -26,9 +26,9 @@ if not exist "%~dp0petapp\web3d\dist\pet3d.bundle.js" (
     echo [桌面宠物] 警告：未找到 3D 渲染包 petapp\web3d\dist\pet3d.bundle.js，请确认已完整解压压缩包。
 )
 
-%PYTHON% -c "from PyQt6.QtWebEngineWidgets import QWebEngineView; import PyQt6, cv2, PIL, numpy, scipy" >nul 2>nul
+%PYTHON% -c "from PyQt6.QtWebEngineWidgets import QWebEngineView; import PyQt6, cv2, PIL, numpy, edge_tts, miniaudio" >nul 2>nul
 if errorlevel 1 (
-    echo [桌面宠物] 首次启动检测到缺少 3D 渲染或运行依赖，正在自动安装，请稍候...
+    echo [桌面宠物] 首次启动检测到缺少 3D 渲染或真人语音依赖，正在一键自动配置，请稍候...
     %PYTHON% -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
     if errorlevel 1 (
         echo [桌面宠物] 镜像源安装失败，尝试使用默认源安装...

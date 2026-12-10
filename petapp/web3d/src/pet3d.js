@@ -264,6 +264,9 @@ class DesklingStage3D {
       voiceIh: 0,
       voiceOu: 0,
       voiceEe: 0,
+      musicActive: false,
+      musicEnergy: 0,
+      musicBeat: 0,
       perched: false,
       petHeight: 216,
       interactionZone: '',
@@ -1360,10 +1363,16 @@ class DesklingStage3D {
       const mp = clamp(this.idleMicroTime / this.idleMicroDuration, 0, 1);
       microEnv = smoothstep(0.0, 0.22, mp) * (1.0 - smoothstep(0.78, 1.0, mp));
     }
+    const musicDuck =
+      anim.musicActive && (anim.musicEnergy || 0) > 0.04
+        ? clamp((anim.musicEnergy || 0) * 0.92, 0, 0.90)
+        : 0;
     const reactDuck = clamp(
-      (anim.patIntensity || 0) * 0.30 + (anim.interactionPulse || 0) * 0.48 + (anim.speaking ? 0.14 : 0),
+      (anim.patIntensity || 0) * 0.30 +
+        (anim.interactionPulse || 0) * 0.56 +
+        (anim.speaking ? 0.14 : 0),
       0,
-      0.68
+      0.72
     );
 
     const useVrmaIdle =
@@ -1374,7 +1383,7 @@ class DesklingStage3D {
       !hasOneshotVrma &&
       (this.state.landSquash || 0) < 0.01;
     const targetIdleWeight = useVrmaIdle
-      ? clamp(1.0 - Math.max(microEnv * 0.88, reactDuck), 0.10, 1.0)
+      ? clamp(1.0 - Math.max(microEnv * 0.88, reactDuck, musicDuck), 0.06, 1.0)
       : 0.0;
     this.vrma.vrmaWeight = damp(this.vrma.vrmaWeight, targetIdleWeight, 7.5, dt);
 
@@ -1553,6 +1562,7 @@ class DesklingStage3D {
       const zoneSurprised =
         zName === 'cheek' ? zPulse * 0.58
         : zName === 'belly' ? zPulse * 0.42
+        : zName === 'dizzy' ? zPulse * 0.85
         : 0;
       const zoneRelaxed = zName === 'head_top' ? zPulse * 0.52 : 0;
       const aaTarget = feedingIK
@@ -1789,6 +1799,9 @@ class DesklingStage3D {
       foodSpicy: Boolean(st.foodSpicy),
       speaking: Boolean(st.speaking),
       speakSeed: st.speakSeed || 0,
+      musicActive: Boolean(st.musicActive),
+      musicEnergy: clamp(st.musicEnergy || 0, 0, 1),
+      musicBeat: clamp(st.musicBeat || 0, 0, 1),
       performName: this.performName,
       performTime: this.performTime,
       performDuration: this.performDuration,
@@ -1818,6 +1831,9 @@ class DesklingStage3D {
     anim.voiceIh = clamp(st.voiceIh || 0, 0, 1);
     anim.voiceOu = clamp(st.voiceOu || 0, 0, 1);
     anim.voiceEe = clamp(st.voiceEe || 0, 0, 1);
+    anim.musicActive = Boolean(st.musicActive);
+    anim.musicEnergy = clamp(st.musicEnergy || 0, 0, 1);
+    anim.musicBeat = clamp(st.musicBeat || 0, 0, 1);
     const lipPreview = this._computeLipSync(anim);
     anim.lipOpen = clamp(
       Math.max(anim.voiceEnergy * 0.92, lipPreview.aa, lipPreview.ou * 0.85, lipPreview.ee * 0.65, lipPreview.ih * 0.55),
@@ -1909,6 +1925,7 @@ class DesklingStage3D {
       Boolean(this.idleMicroName) ||
       Boolean(this.vrma.oneshotAction) ||
       Boolean(st.speaking) ||
+      Boolean(st.musicActive) ||
       (st.voiceEnergy || 0) > 0.01 ||
       mode === 'study' ||
       this.interactionPulse > 0.02 ||

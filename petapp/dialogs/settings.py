@@ -34,7 +34,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, cloud_ai, net, packager, tts, web3d_view, win32
+from .. import __version__, ai_chat, cloud_ai, desktop_app, net, packager, tts, web3d_view, win32
 from ..config import MAX_PETS_LIMIT, CharacterConfig
 from ..theme import font
 from ..window import MAX_SCALE, MIN_SCALE, PetWindow
@@ -519,8 +519,98 @@ class SettingsDialog(QDialog):
         self._pomo_summary_label.setObjectName("muted")
         self._pomo_summary_label.setFont(font(9.5))
         grid.addWidget(self._pomo_summary_label, 6, 1)
+
+        self._music_check = QCheckBox("🎵 听歌律动起舞")
+        self._music_check.setChecked(self.manager.settings.music_dance_enabled)
+        self._music_check.setEnabled(win32.IS_WINDOWS)
+        self._music_check.setFont(font(10))
+        self._music_check.setToolTip(
+            "零侵入只读监测系统播放电平，检测到持续放音乐时桌宠自动踩点点头、摇摆并飘出音符。"
+        )
+        grid.addWidget(self._music_check, 7, 0)
+        music_hint = QLabel("播放音乐时自动跟着节拍点头摇摆、飘出音符（不录音、隐藏自动暂停）")
+        music_hint.setObjectName("muted")
+        music_hint.setFont(font(9))
+        grid.addWidget(music_hint, 7, 1)
+
+        self._health_check = QCheckBox("💧 喝水 / 久坐提醒")
+        self._health_check.setChecked(self.manager.settings.health_reminder_enabled)
+        self._health_check.setFont(font(10))
+        self._health_check.setToolTip("到点时桌宠自动伸懒腰并语音提醒喝水、活动肩颈。")
+        grid.addWidget(self._health_check, 8, 0)
+        health_row = QHBoxLayout()
+        health_row.setSpacing(8)
+        self._health_spin = QSpinBox()
+        self._health_spin.setRange(15, 180)
+        self._health_spin.setSingleStep(5)
+        self._health_spin.setValue(max(15, min(180, int(self.manager.settings.health_reminder_minutes))))
+        self._health_spin.setPrefix("每 ")
+        self._health_spin.setSuffix(" 分钟")
+        self._health_spin.setFont(font(9.5))
+        health_row.addWidget(self._health_spin)
+        health_hint = QLabel("定时温馨伸懒腰提醒，不打扰番茄钟与睡眠")
+        health_hint.setObjectName("muted")
+        health_hint.setFont(font(9))
+        health_row.addWidget(health_hint)
+        health_row.addStretch(1)
+        grid.addLayout(health_row, 8, 1)
+
+        self._autostart_check = QCheckBox("🚀 开机自动启动")
+        self._autostart_check.setChecked(desktop_app.is_autostart_enabled())
+        self._autostart_check.setEnabled(win32.IS_WINDOWS)
+        self._autostart_check.setFont(font(10))
+        self._autostart_check.setToolTip("登录 Windows 后自动在桌面启动桌宠（无需管理员权限）。")
+        grid.addWidget(self._autostart_check, 9, 0)
+        app_row = QHBoxLayout()
+        app_row.setSpacing(8)
+        shortcut_btn = QPushButton("🖥️ 创建桌面与开始菜单图标")
+        shortcut_btn.setEnabled(win32.IS_WINDOWS)
+        shortcut_btn.clicked.connect(self._on_create_shortcuts)
+        self._desktop_app_status = QLabel("像普通桌面软件一样直接双击图标启动（无黑框）")
+        self._desktop_app_status.setObjectName("muted")
+        self._desktop_app_status.setFont(font(9))
+        app_row.addWidget(shortcut_btn)
+        app_row.addWidget(self._desktop_app_status, 1)
+        grid.addLayout(app_row, 9, 1)
+
         inner.addLayout(grid)
         layout.addWidget(section)
+
+        # Cross-version persistent companion progression & sync card
+        prog_card = QFrame()
+        prog_card.setObjectName("settingsSection")
+        prog_lay = QVBoxLayout(prog_card)
+        prog_lay.setContentsMargins(18, 14, 18, 14)
+        prog_lay.setSpacing(8)
+        prog_title = QLabel("💖 亲密度养成与跨版本自动同步")
+        prog_title.setFont(font(11.5, QFont.Weight.Bold))
+        prog_lay.addWidget(prog_title)
+        self._affection_detail_lbl = QLabel("")
+        self._affection_detail_lbl.setFont(font(9.6, QFont.Weight.DemiBold))
+        self._affection_detail_lbl.setWordWrap(True)
+        prog_lay.addWidget(self._affection_detail_lbl)
+        sync_hint = QLabel(
+            f"档案位置：{self.manager.profile_path}\n"
+            "统一存储在用户目录，源码版/新版 exe 升级或更换安装目录均自动无损迁移与同步，不隔离、不丢档。"
+        )
+        sync_hint.setObjectName("muted")
+        sync_hint.setFont(font(8.8))
+        sync_hint.setWordWrap(True)
+        prog_lay.addWidget(sync_hint)
+        prog_btns = QHBoxLayout()
+        prog_btns.setSpacing(8)
+        export_btn = QPushButton("📤 导出养成档案…")
+        export_btn.clicked.connect(self._on_export_profile)
+        import_btn = QPushButton("📥 导入并无损合并…")
+        import_btn.clicked.connect(self._on_import_profile)
+        self._profile_sync_status = QLabel("")
+        self._profile_sync_status.setObjectName("muted")
+        self._profile_sync_status.setFont(font(9))
+        prog_btns.addWidget(export_btn)
+        prog_btns.addWidget(import_btn)
+        prog_btns.addWidget(self._profile_sync_status, 1)
+        prog_lay.addLayout(prog_btns)
+        layout.addWidget(prog_card)
         layout.addStretch(1)
         return page
 
@@ -536,6 +626,14 @@ class SettingsDialog(QDialog):
         self.manager.settings.image_api_model = (
             self._img_model_edit.text().strip() or "Kwai-Kolors/Kolors"
         )
+        if hasattr(self, "_chat_base_edit"):
+            self.manager.settings.chat_api_base = (
+                self._chat_base_edit.text().strip() or "https://api.siliconflow.cn/v1"
+            )
+            self.manager.settings.chat_api_key = self._chat_key_edit.text().strip()
+            self.manager.settings.chat_api_model = (
+                self._chat_model_edit.text().strip() or "Qwen/Qwen2.5-7B-Instruct"
+            )
         self.manager.save_settings()
         if show_status and hasattr(self, "_ai_save_status"):
             self._ai_save_status.setText("✅ 已加密保存到本地设置")
@@ -620,19 +718,55 @@ class SettingsDialog(QDialog):
         self._img_model_edit.setPlaceholderText("Kwai-Kolors/Kolors 或 black-forest-labs/FLUX.1-dev")
         form.addWidget(img_model_lbl, 4, 0)
         form.addWidget(self._img_model_edit, 4, 1)
+
+        chat_base_lbl = QLabel("💬 对话 API 地址")
+        chat_base_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._chat_base_edit = QLineEdit(self.manager.settings.chat_api_base)
+        self._chat_base_edit.setPlaceholderText("https://api.siliconflow.cn/v1 或 http://localhost:11434/v1")
+        form.addWidget(chat_base_lbl, 5, 0)
+        form.addWidget(self._chat_base_edit, 5, 1)
+
+        chat_key_lbl = QLabel("💬 对话 API Key")
+        chat_key_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._chat_key_edit = _make_secret_line_edit(
+            self.manager.settings.chat_api_key,
+            "sk-... （OpenAI / DeepSeek / 硅基流动 Key；本机 Ollama 可留空）",
+        )
+        form.addWidget(chat_key_lbl, 6, 0)
+        form.addWidget(self._chat_key_edit, 6, 1)
+
+        chat_model_lbl = QLabel("💬 对话模型名称")
+        chat_model_lbl.setFont(font(9.5, QFont.Weight.DemiBold))
+        self._chat_model_edit = QLineEdit(self.manager.settings.chat_api_model)
+        self._chat_model_edit.setPlaceholderText("Qwen/Qwen2.5-7B-Instruct / deepseek-chat / qwen2.5:7b")
+        form.addWidget(chat_model_lbl, 7, 0)
+        form.addWidget(self._chat_model_edit, 7, 1)
         inner.addLayout(form)
 
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(10)
+        btn_row.setSpacing(8)
         save_ai = QPushButton("保存接口配置")
         save_ai.setObjectName("primary")
+        self._chat_preset_combo = QComboBox()
+        self._chat_preset_combo.setFont(font(9))
+        self._chat_preset_combo.addItem("⚡ 一键填入常用对话预设…", "")
+        for pid, plabel, _pbase, _pmodel in ai_chat.CHAT_API_PRESETS:
+            self._chat_preset_combo.addItem(plabel, pid)
+        self._chat_preset_combo.currentIndexChanged.connect(self._on_chat_preset_chosen)
+        self._test_chat_btn = QPushButton("🔌 测试对话连接")
+        self._test_chat_btn.clicked.connect(self._on_test_chat_api)
+        save_ai.clicked.connect(lambda _=False: self._save_ai_cfg(show_status=True))
+        btn_row.addWidget(save_ai)
+        btn_row.addWidget(self._chat_preset_combo)
+        btn_row.addWidget(self._test_chat_btn)
+        btn_row.addStretch(1)
+        inner.addLayout(btn_row)
+
         self._ai_save_status = QLabel("")
         self._ai_save_status.setObjectName("muted")
         self._ai_save_status.setFont(font(9))
-        save_ai.clicked.connect(lambda _=False: self._save_ai_cfg(show_status=True))
-        btn_row.addWidget(save_ai)
-        btn_row.addWidget(self._ai_save_status, 1)
-        inner.addLayout(btn_row)
+        self._ai_save_status.setWordWrap(True)
+        inner.addWidget(self._ai_save_status)
 
         divider = QFrame()
         divider.setObjectName("settingsDivider")
@@ -719,6 +853,10 @@ class SettingsDialog(QDialog):
         self._tts_voice_combo.currentIndexChanged.connect(self._on_tts_voice_changed)
         self._tts_rate_spin.valueChanged.connect(self.manager.set_tts_rate)
         self._social_check.toggled.connect(self.manager.set_social_enabled)
+        self._music_check.toggled.connect(self.manager.set_music_dance_enabled)
+        self._health_check.toggled.connect(self.manager.set_health_reminder_enabled)
+        self._health_spin.valueChanged.connect(self.manager.set_health_reminder_minutes)
+        self._autostart_check.toggled.connect(self._on_autostart_toggled)
         self._watch_check.toggled.connect(self.manager.set_auto_watch_enabled)
         self._mischief_check.toggled.connect(self.manager.set_mischief_enabled)
         self._max_spin.valueChanged.connect(self.manager.set_max_pets)
@@ -1041,6 +1179,98 @@ class SettingsDialog(QDialog):
                 if cnt > 0
                 else "今天还没有完成的番茄钟 · 右键桌宠「🍅 番茄钟陪学」即可开始"
             )
+        if hasattr(self, "_affection_detail_lbl"):
+            if active is not None:
+                prog = self.manager.profile.for_character(active.config.slug)
+                self._affection_detail_lbl.setText(
+                    f"当前「{active.config.name}」：{prog.summary_text()} · "
+                    f"连续打卡 {max(1, prog.streak_days)} 天 · "
+                    f"累计陪伴 {int(prog.companion_minutes)} 分钟"
+                    f"（摸头 {prog.pats} · 投喂 {prog.feeds} · 聊天 {prog.chats} · 番茄 {prog.pomodoros}）"
+                )
+            else:
+                self._affection_detail_lbl.setText(
+                    f"已同步 {len(self.manager.profile.characters)} 位角色的养成档案 · "
+                    f"累计完成 {self.manager.profile.total_pomodoros} 个番茄钟"
+                )
+
+    def _on_chat_preset_chosen(self, index: int) -> None:
+        pid = str(self._chat_preset_combo.currentData() or "")
+        if not pid:
+            return
+        for preset_id, label, base_url, model_name in ai_chat.CHAT_API_PRESETS:
+            if preset_id == pid:
+                self._chat_base_edit.setText(base_url)
+                self._chat_model_edit.setText(model_name)
+                if preset_id == "ollama":
+                    self._chat_key_edit.setText("")
+                self._save_ai_cfg(show_status=False)
+                hint = (
+                    "请先安装 Ollama 并在本机运行 ollama serve"
+                    if preset_id == "ollama"
+                    else "填入对应免费/个人 API Key 后点击「🔌 测试对话连接」即可"
+                )
+                self._ai_save_status.setText(f"✅ 已填入 {label} · {hint}")
+                break
+        self._chat_preset_combo.blockSignals(True)
+        self._chat_preset_combo.setCurrentIndex(0)
+        self._chat_preset_combo.blockSignals(False)
+
+    def _on_test_chat_api(self) -> None:
+        self._save_ai_cfg(show_status=False)
+        self._test_chat_btn.setEnabled(False)
+        self._ai_save_status.setText("⏳ 正在测试对话接口连接…")
+        settings = self.manager.settings
+
+        def _work(_prog, _cancel) -> tuple[bool, str]:
+            return ai_chat.test_chat_connection(settings)
+
+        def _done(ok: bool, result: object, err: str) -> None:
+            self._test_chat_btn.setEnabled(True)
+            if ok and isinstance(result, tuple) and len(result) == 2:
+                self._ai_save_status.setText(str(result[1]))
+            else:
+                self._ai_save_status.setText(f"❌ 测试异常：{err}")
+
+        self._tasks.run(_work, on_done=_done)
+
+    def _on_autostart_toggled(self, enabled: bool) -> None:
+        ok, msg = desktop_app.set_autostart_enabled(enabled)
+        if hasattr(self, "_desktop_app_status"):
+            self._desktop_app_status.setText(("✅ " if ok else "⚠️ ") + msg)
+
+    def _on_create_shortcuts(self) -> None:
+        ok, msg = desktop_app.create_app_shortcuts(desktop=True, start_menu=True)
+        if hasattr(self, "_desktop_app_status"):
+            self._desktop_app_status.setText(("✅ " if ok else "⚠️ ") + msg)
+
+    def _on_export_profile(self) -> None:
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出跨版本养成档案",
+            str(Path.home() / "deskling_profile_backup.json"),
+            "JSON 档案 (*.json)",
+        )
+        if not dest:
+            return
+        try:
+            self.manager.export_profile(Path(dest))
+            self._profile_sync_status.setText(f"✅ 已导出：{Path(dest).name}")
+        except Exception as exc:
+            self._profile_sync_status.setText(f"导出失败：{exc}")
+
+    def _on_import_profile(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择要无损合并的养成档案",
+            str(Path.home()),
+            "JSON 档案 (*.json)",
+        )
+        if not src:
+            return
+        ok, msg = self.manager.import_merge_profile(Path(src))
+        self._profile_sync_status.setText(("✅ " if ok else "⚠️ ") + msg)
+        self._refresh()
 
     def _on_test_tts(self) -> None:
         self.manager.test_tts_voice()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .about import ABOUT_HTML, AboutDialog
 from .cc0_store import CC0ModelStoreDialog
+from .chat_dialog import PetChatDialog
 from .face_rig_dialog import FaceRigCalibrationDialog
 from .import_dialog import (
     CharacterEditDialog,
@@ -15,6 +16,7 @@ from .import_dialog import (
 from .motion_library import ANIMATION_SLOTS, MotionLibraryPage
 from .settings import SettingsDialog
 from .task_runner import BackgroundTask, TaskManager
+from .welcome_dialog import FirstRunSetupDialog, WelcomeChoices
 
 __all__ = [
     "ABOUT_HTML",
@@ -27,8 +29,11 @@ __all__ = [
     "CharacterImportInfo",
     "EditCharacterDialog",
     "FaceRigCalibrationDialog",
+    "FirstRunSetupDialog",
     "ImportCharacterDialog",
     "MotionLibraryPage",
+    "PetChatDialog",
     "SettingsDialog",
     "TaskManager",
+    "WelcomeChoices",
 ]

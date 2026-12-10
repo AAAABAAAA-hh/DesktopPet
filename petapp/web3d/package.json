@@ -1,6 +1,6 @@
 {
   "name": "web3d",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Deskling embedded Three.js + VRM 3D/2.5D renderer",
   "private": true,
   "type": "module",

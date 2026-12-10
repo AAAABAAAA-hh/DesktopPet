@@ -383,6 +383,19 @@ class OverlayPainter:
                     Qt.AlignmentFlag.AlignCenter,
                     particle.text or "💤",
                 )
+            elif particle.kind == "note":
+                painter.setFont(emoji_font(max(11, int(particle.size))))
+                painter.setPen(particle.colour)
+                painter.drawText(
+                    QRectF(
+                        particle.x - particle.size * 0.95,
+                        particle.y - particle.size * 0.95,
+                        particle.size * 1.9,
+                        particle.size * 1.9,
+                    ),
+                    Qt.AlignmentFlag.AlignCenter,
+                    particle.text or "🎵",
+                )
             elif particle.kind == "crumb":
                 painter.setBrush(particle.colour)
                 painter.drawEllipse(QPointF(particle.x, particle.y), particle.size, particle.size * 0.82)

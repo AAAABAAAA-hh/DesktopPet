@@ -127,11 +127,17 @@ export class Anime25DMesh {
     this.faceMesh = null;
     this.blushAlpha = 0;
     this.happyEyesAlpha = 0;
+    this.angryBrowAlpha = 0;
+    this.sparkleEyeAlpha = 0;
+    this.dizzyAlpha = 0;
     this.mouthOpenVal = 0;
     this.mouthWidthVal = 1.0;
     this._lastDrawnBlink = -1;
     this._lastDrawnBlush = -1;
     this._lastDrawnHappy = -1;
+    this._lastDrawnAngry = -1;
+    this._lastDrawnSparkle = -1;
+    this._lastDrawnDizzy = -1;
     this._lastDrawnMouth = -1;
     this._lastDrawnMouthW = -1;
     this._initFaceOverlay();
@@ -277,14 +283,26 @@ export class Anime25DMesh {
       (pat > 0.32 || (zName === 'head_top' && zPulse > 0.32) || (zName === 'belly' && zPulse > 0.45));
     this.happyEyesAlpha = damp(this.happyEyesAlpha, wantHappyEyes ? 1.0 : 0.0, 14.0, dt);
 
+    const wantAngry = mode !== 'sleep' && (expr === 'angry' || expr === 'rage' || mode === 'rage');
+    this.angryBrowAlpha = damp(this.angryBrowAlpha, wantAngry ? 1.0 : 0.0, 12.0, dt);
+
+    const wantSparkle =
+      mode !== 'sleep' &&
+      !wantAngry &&
+      (expr === 'happy' || anim.musicActive || anim.performName === 'dance' || anim.performName === 'jump');
+    this.sparkleEyeAlpha = damp(this.sparkleEyeAlpha, wantSparkle ? 0.88 : 0.0, 9.5, dt);
+
+    const wantDizzy = mode !== 'sleep' && zName === 'dizzy' && zPulse > 0.05 ? zPulse : 0.0;
+    this.dizzyAlpha = damp(this.dizzyAlpha, wantDizzy, 12.0, dt);
+
     const blinkVal = mode === 'sleep' ? 1.0 : clamp(Math.max(anim.blink || 0, this.happyEyesAlpha), 0, 1);
 
     // 2.5D lip-sync mouth openness (real audio energy / speaking rhythm / eating chew)
     const targetMouthOpen =
       mode === 'sleep'
         ? 0.0
-        : clamp(Math.max(anim.mouthOpen || 0, anim.lipOpen || 0), 0, 1.0);
-    const targetMouthW = clamp(anim.lipWidth || 1.0, 0.72, 1.28);
+        : clamp(Math.max(anim.mouthOpen || 0, anim.lipOpen || 0, this.dizzyAlpha * 0.45), 0, 1.0);
+    const targetMouthW = clamp(this.dizzyAlpha > 0.2 ? 0.78 : (anim.lipWidth || 1.0), 0.72, 1.28);
     this.mouthOpenVal = damp(this.mouthOpenVal, targetMouthOpen, 22.0, dt);
     this.mouthWidthVal = damp(this.mouthWidthVal, targetMouthW, 18.0, dt);
 
@@ -293,6 +311,9 @@ export class Anime25DMesh {
       Math.abs(blinkVal - this._lastDrawnBlink) < 0.015 &&
       Math.abs(this.blushAlpha - this._lastDrawnBlush) < 0.015 &&
       Math.abs(this.happyEyesAlpha - this._lastDrawnHappy) < 0.02 &&
+      Math.abs(this.angryBrowAlpha - this._lastDrawnAngry) < 0.02 &&
+      Math.abs(this.sparkleEyeAlpha - this._lastDrawnSparkle) < 0.02 &&
+      Math.abs(this.dizzyAlpha - this._lastDrawnDizzy) < 0.02 &&
       Math.abs(this.mouthOpenVal - this._lastDrawnMouth) < 0.018 &&
       Math.abs(this.mouthWidthVal - this._lastDrawnMouthW) < 0.03
     ) {
@@ -301,6 +322,9 @@ export class Anime25DMesh {
     this._lastDrawnBlink = blinkVal;
     this._lastDrawnBlush = this.blushAlpha;
     this._lastDrawnHappy = this.happyEyesAlpha;
+    this._lastDrawnAngry = this.angryBrowAlpha;
+    this._lastDrawnSparkle = this.sparkleEyeAlpha;
+    this._lastDrawnDizzy = this.dizzyAlpha;
     this._lastDrawnMouth = this.mouthOpenVal;
     this._lastDrawnMouthW = this.mouthWidthVal;
 
@@ -308,7 +332,14 @@ export class Anime25DMesh {
     const W = this.faceCanvas.width;
     const H = this.faceCanvas.height;
     ctx.clearRect(0, 0, W, H);
-    if (blinkVal < 0.015 && this.blushAlpha < 0.015 && this.mouthOpenVal < 0.03) {
+    if (
+      blinkVal < 0.015 &&
+      this.blushAlpha < 0.015 &&
+      this.angryBrowAlpha < 0.02 &&
+      this.sparkleEyeAlpha < 0.02 &&
+      this.dizzyAlpha < 0.02 &&
+      this.mouthOpenVal < 0.03
+    ) {
       this.faceMesh.visible = false;
       this.faceTex.needsUpdate = true;
       return;
@@ -445,6 +476,75 @@ export class Anime25DMesh {
       ctx.quadraticCurveTo(mx, my - mRy * 0.86, mx + mRx * 0.92, my - mRy * 0.08);
       ctx.stroke();
       ctx.restore();
+    }
+
+    // 4. Anime comic emotion accents (furrowed angry brows, happy eye sparkles, dizzy swirls)
+    if (rig.confidence >= 0.45) {
+      const [lr, lg, lb] = rig.lashColor;
+      if (this.angryBrowAlpha > 0.03) {
+        const a = this.angryBrowAlpha * 0.90;
+        const eyes = [
+          [rig.leftEye, 1],
+          [rig.rightEye, -1],
+        ];
+        for (const [eye, slopeDir] of eyes) {
+          const ex = eye.x * W;
+          const ey = eye.y * H - Math.max(5.5, eye.ry * H * 1.45);
+          const rx = Math.max(4.5, eye.rx * W * 0.95);
+          ctx.save();
+          ctx.strokeStyle = `rgba(${lr},${lg},${lb},${a.toFixed(3)})`;
+          ctx.lineWidth = Math.max(1.8, rx * 0.16);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(ex - rx * 0.85, ey - slopeDir * 3.2);
+          ctx.lineTo(ex + rx * 0.85, ey + slopeDir * 3.2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+      if (this.sparkleEyeAlpha > 0.04 && blinkVal < 0.45) {
+        const sa = this.sparkleEyeAlpha * (1.0 - blinkVal * 1.8);
+        for (const eye of [rig.leftEye, rig.rightEye]) {
+          const sx = eye.x * W + Math.max(4, eye.rx * W * 0.72);
+          const sy = eye.y * H - Math.max(2.5, eye.ry * H * 0.55);
+          const r = Math.max(2.4, eye.rx * W * 0.28);
+          ctx.save();
+          ctx.fillStyle = `rgba(255,252,224,${clamp(sa, 0, 0.95).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy - r);
+          ctx.quadraticCurveTo(sx + r * 0.2, sy - r * 0.2, sx + r, sy);
+          ctx.quadraticCurveTo(sx + r * 0.2, sy + r * 0.2, sx, sy + r);
+          ctx.quadraticCurveTo(sx - r * 0.2, sy + r * 0.2, sx - r, sy);
+          ctx.quadraticCurveTo(sx - r * 0.2, sy - r * 0.2, sx, sy - r);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+      if (this.dizzyAlpha > 0.05) {
+        const da = this.dizzyAlpha * 0.88;
+        const rot = (anim.time || 0) * 7.5;
+        for (const eye of [rig.leftEye, rig.rightEye]) {
+          const ex = eye.x * W;
+          const ey = eye.y * H;
+          const maxR = Math.max(4.5, Math.min(eye.rx * W, eye.ry * H) * 0.88);
+          ctx.save();
+          ctx.translate(ex, ey);
+          ctx.rotate(rot);
+          ctx.strokeStyle = `rgba(${lr},${lg},${lb},${da.toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          for (let step = 0; step <= 26; step++) {
+            const ang = (step / 26) * Math.PI * 3.5;
+            const rad = (step / 26) * maxR;
+            const px = Math.cos(ang) * rad;
+            const py = Math.sin(ang) * rad;
+            if (step === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
     this.faceTex.needsUpdate = true;
@@ -1069,6 +1169,24 @@ export class Anime25DMesh {
         tLArmZ = 0.06 * env;
         tRArmZ = 0.06 * env;
       }
+    }
+
+    // System audio music-rhythm sway for 2.5D characters
+    if (
+      anim.musicActive &&
+      (anim.musicEnergy || 0) > 0.04 &&
+      (mode === 'idle' || mode === 'sit') &&
+      !anim.performName
+    ) {
+      const g = Math.min(1.0, (anim.musicEnergy || 0) * 1.15);
+      const groove = Math.sin(t * 5.6);
+      const beat = clamp(anim.musicBeat || 0, 0, 1);
+      tTorsoRot += groove * 0.065 * g;
+      tHeadRot += Math.sin(t * 5.6 - 0.5) * 0.095 * g;
+      tHeadNodY -= beat * 0.018 * g;
+      tHipShiftY += (-beat * 0.022 + Math.abs(Math.cos(t * 5.6)) * 0.012) * g;
+      tLArmRot += (0.12 + groove * 0.14) * g;
+      tRArmRot += (0.12 - groove * 0.14) * g;
     }
 
     const ps = this.pose;

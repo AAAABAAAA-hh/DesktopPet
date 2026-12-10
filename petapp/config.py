@@ -135,6 +135,25 @@ DEFAULT_LINES: dict[str, list[str]] = {
         "{other} 别偷懒啦，快一起陪主人干活～",
         "收到 {other} 的暗号！今天也要元气满满！",
     ],
+    "music_dance": [
+        "这首歌节奏不错呀，一起摇摆～",
+        "哇，放歌啦！让我跟着节拍动起来！",
+        "这旋律好上头，踩点摇摆中～",
+    ],
+    "dizzy": [
+        "哇啊啊转晕啦！别在头顶画圈圈！",
+        "星星在转……快停下，我头晕啦！",
+        "呜哇，眼前全是小圈圈……",
+    ],
+    "health_break": [
+        "坐太久啦！快起来喝口水、伸个大懒腰吧～",
+        "健康打卡时间！活动一下脖子和肩膀哦～",
+        "休息两分钟，喝杯温水眼睛更舒服呀！",
+    ],
+    "level_up": [
+        "好感度升级啦！以后也要一直一起玩哦～",
+        "我们的默契又更进一步啦！谢谢你的陪伴！",
+    ],
     "pat_all": ["排队排队，一个一个来。"],
     "welcome_hint": ["右键可以打开菜单；右下角托盘能召唤其他同学哦。"],
 }
@@ -764,7 +783,7 @@ def load_characters(characters_dir: Path) -> list[CharacterConfig]:
 # global preferences
 # ---------------------------------------------------------------------------
 
-_SECRET_FIELDS = ("tripo_api_key", "hf_token", "image_api_key")
+_SECRET_FIELDS = ("tripo_api_key", "hf_token", "image_api_key", "chat_api_key")
 
 
 @dataclass
@@ -776,6 +795,11 @@ class Settings:
     tts_voice: str = "auto"
     #: Multi-pet desktop social encounters when two pets meet nearby.
     social_enabled: bool = True
+    #: System audio rhythm detection (auto-groove when music is playing).
+    music_dance_enabled: bool = True
+    #: Periodic water / stretch health reminder.
+    health_reminder_enabled: bool = False
+    health_reminder_minutes: int = 45
     #: Daily Pomodoro completion tracker.
     pomodoro_count: int = 0
     pomodoro_date: str = ""
@@ -787,12 +811,15 @@ class Settings:
     first_run: bool = True
     # Per-character display scale chosen in the settings panel.
     scales: dict[str, float] = field(default_factory=dict)
-    # Optional cloud AI 3D & Image recreation API settings (DPAPI-protected on Windows).
+    # Optional cloud AI 3D, Image & Chat API settings (DPAPI-protected on Windows).
     tripo_api_key: str = ""
     hf_token: str = ""
     image_api_base: str = "https://api.siliconflow.cn/v1"
     image_api_key: str = ""
     image_api_model: str = "Kwai-Kolors/Kolors"
+    chat_api_base: str = "https://api.siliconflow.cn/v1"
+    chat_api_key: str = ""
+    chat_api_model: str = "Qwen/Qwen2.5-7B-Instruct"
 
     def scale_for(self, slug: str, fallback: float) -> float:
         value = self.scales.get(slug)
@@ -832,12 +859,19 @@ class Settings:
             "sound_enabled",
             "tts_enabled",
             "social_enabled",
+            "music_dance_enabled",
+            "health_reminder_enabled",
             "mischief_enabled",
             "auto_watch",
             "first_run",
         ):
             if field_name in raw:
                 setattr(settings, field_name, bool(raw[field_name]))
+        if "health_reminder_minutes" in raw:
+            try:
+                settings.health_reminder_minutes = max(15, min(180, int(raw["health_reminder_minutes"])))
+            except (TypeError, ValueError):
+                pass
         if "tts_rate" in raw:
             try:
                 settings.tts_rate = max(-4, min(4, int(raw["tts_rate"])))
@@ -859,7 +893,7 @@ class Settings:
                 pass
         if isinstance(raw.get("last_character"), str):
             settings.last_character = raw["last_character"]
-        for str_field in ("image_api_base", "image_api_model"):
+        for str_field in ("image_api_base", "image_api_model", "chat_api_base", "chat_api_model"):
             if isinstance(raw.get(str_field), str):
                 setattr(settings, str_field, raw[str_field])
         for secret_field in _SECRET_FIELDS:

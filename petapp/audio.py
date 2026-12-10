@@ -64,6 +64,11 @@ class SoundPlayer:
     def tts_neural_available(self) -> bool:
         return self._tts is not None and self._tts.neural_available
 
+    def is_voice_playing(self) -> bool:
+        """True while Deskling itself is actively playing a voice/TTS clip."""
+
+        return time.monotonic() < self._voice_hold_until
+
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
         if not enabled:

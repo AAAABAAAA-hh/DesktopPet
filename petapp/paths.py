@@ -80,8 +80,15 @@ def _user_data_dir() -> Path:
     return Path.cwd()
 
 
+#: Persistent per-user shared directory across all versions and install folders
+#: (always %APPDATA%\\Deskling on Windows, never isolated per version/exe folder).
+SHARED_USER_DATA_DIR = _user_data_dir()
+#: Cross-version companion affection & progression profile (auto-migrated & synced).
+PROFILE_FILE = SHARED_USER_DATA_DIR / "profile.json"
+PROFILE_BACKUP_FILE = SHARED_USER_DATA_DIR / "profile.backup.json"
+
 if FROZEN:
-    DATA_DIR = _user_data_dir()
+    DATA_DIR = SHARED_USER_DATA_DIR
     #: Editable copy of the characters, seeded from the bundle on first run.
     CHARACTERS_DIR = DATA_DIR / "characters"
 else:

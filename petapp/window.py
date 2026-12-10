@@ -215,6 +215,15 @@ class PetWindow(QWidget):
         self._study_is_pomodoro = False
         self._study_mid_cheered = False
         self._last_pomodoro_sec = -1
+        self._music_active = False
+        self._music_energy = 0.0
+        self._music_beat = 0.0
+        self._next_music_note = 0.0
+        self._shake_last_x = 0.0
+        self._shake_last_dir = 0
+        self._shake_flips = 0
+        self._shake_window_start = 0.0
+        self._dizzy_cooldown = 0.0
         self._sleep_started = 0.0
         self._next_zzz = 0.0
         self._rage_started = 0.0
@@ -963,6 +972,14 @@ class PetWindow(QWidget):
             except Exception:
                 voice_e = voice_aa = voice_ih = voice_ou = voice_ee = 0.0
 
+        self._track_head_mouse_shake(now, look_x, look_y)
+        if self._music_active and self._music_energy > 0.12 and self._mode in {
+            Activity.IDLE.value,
+            Activity.SIT.value,
+        } and now >= self._next_music_note:
+            self._spawn_music_note()
+            self._next_music_note = now + self._rng.uniform(1.1, 1.9)
+
         self._renderer.push_state(
             {
                 "mode": "sleep" if not self.model.awake() else self._mode,
@@ -987,6 +1004,9 @@ class PetWindow(QWidget):
                 "voiceIh": round(float(voice_ih), 3),
                 "voiceOu": round(float(voice_ou), 3),
                 "voiceEe": round(float(voice_ee), 3),
+                "musicActive": bool(self._music_active),
+                "musicEnergy": round(float(self._music_energy), 3),
+                "musicBeat": round(float(self._music_beat), 3),
                 "perched": bool(self._perch_hwnd),
                 "petHeight": int(self._pet_h),
                 "interactionZone": self._interaction_zone,
@@ -1058,6 +1078,10 @@ class PetWindow(QWidget):
             self.update()
             return
         self._spawn_hearts(3 if self._pat_count % 4 else 5)
+        if self._pat_count % 2 == 1:
+            recorder = getattr(self.manager, "record_companion_interaction", None)
+            if callable(recorder):
+                recorder(self, "pat", xp=3)
         if force or self._bubble is None or self._pat_count % 3 == 1:
             self.say(self.config.pick_line("pat"), priority=1, voice_kind="happy")
         self._play_sfx("pat")
@@ -1186,6 +1210,9 @@ class PetWindow(QWidget):
             self.say(line, priority=2, voice_kind="angry")
         else:
             self.say(self.config.pick_line("feed"), priority=1, voice_kind="happy")
+        recorder = getattr(self.manager, "record_companion_interaction", None)
+        if callable(recorder):
+            recorder(self, "feed", xp=6)
         self._play_sfx("eat")
         self._notify_stats()
         _ = outcome
@@ -1324,6 +1351,15 @@ class PetWindow(QWidget):
         self._study_is_pomodoro = bool(pomodoro)
         self._study_mid_cheered = False
         self._last_pomodoro_sec = -1
+        self._music_active = False
+        self._music_energy = 0.0
+        self._music_beat = 0.0
+        self._next_music_note = 0.0
+        self._shake_last_x = 0.0
+        self._shake_last_dir = 0
+        self._shake_flips = 0
+        self._shake_window_start = 0.0
+        self._dizzy_cooldown = 0.0
         self._set_mode(Activity.STUDY.value)
         if pomodoro:
             mins = max(1, int(round(self._study_total / 60.0)))
@@ -1377,6 +1413,9 @@ class PetWindow(QWidget):
                 voice_kind="happy",
             )
             self._notify_stats()
+            recorder = getattr(self.manager, "record_companion_interaction", None)
+            if callable(recorder):
+                recorder(self, "pomodoro", xp=18)
         else:
             self._spawn_confetti(10)
             self._spawn_sparkles(2)
@@ -1545,6 +1584,137 @@ class PetWindow(QWidget):
                     max_life=1.3,
                     size=self._rng.uniform(10, 17),
                     colour=QColor(self._rng.choice(("#F27793", "#F49BAA", "#E75C78", "#FFB1BB"))),
+                )
+            )
+
+    def set_music_state(self, active: bool, energy: float, beat: float) -> None:
+        """Update real-time system music rhythm state pushed from ``SystemMusicMonitor``."""
+
+        self._music_active = bool(active)
+        self._music_energy = max(0.0, min(1.0, float(energy)))
+        self._music_beat = max(0.0, min(1.0, float(beat)))
+
+    def _track_head_mouse_shake(self, now: float, look_x: float, look_y: float) -> None:
+        """Detect rapid cursor back-and-forth shaking near the pet's head -> dizzy easter egg."""
+
+        if (
+            self._mode not in {Activity.IDLE.value, Activity.SIT.value}
+            or now < self._dizzy_cooldown
+            or abs(look_y) > 0.65
+        ):
+            self._shake_flips = 0
+            return
+        dx = look_x - self._shake_last_x
+        self._shake_last_x = look_x
+        if abs(dx) < 0.14:
+            if now - self._shake_window_start > 1.25:
+                self._shake_flips = 0
+            return
+        direction = 1 if dx > 0 else -1
+        if self._shake_flips == 0:
+            self._shake_window_start = now
+            self._shake_last_dir = direction
+            self._shake_flips = 1
+        elif direction != self._shake_last_dir:
+            self._shake_last_dir = direction
+            if now - self._shake_window_start <= 1.25:
+                self._shake_flips += 1
+                if self._shake_flips >= 6:
+                    self._shake_flips = 0
+                    self.trigger_dizzy()
+            else:
+                self._shake_window_start = now
+                self._shake_flips = 1
+
+    def trigger_dizzy(self) -> None:
+        """Playful dizzy reaction when user shakes the cursor rapidly across the pet's face."""
+
+        now = time.monotonic()
+        self._dizzy_cooldown = now + 12.0
+        self._trigger_zone_feedback("dizzy", 1)
+        self.model.pulse(Expression.HIT.value, 1.9)
+        self._spawn_music_note(symbol="💫", count=3)
+        self.say(self.config.pick_line("dizzy", fallback="poke"), priority=1, duration=3.0, voice_kind="poke")
+        self._play_sfx("pop")
+
+    def apply_chat_reply(self, reply: Any) -> None:
+        """Express an AI chat reply via bubble, expression, optional action, and TTS."""
+
+        mood = str(getattr(reply, "mood", "happy") or "happy").lower()
+        expr_map = {
+            "happy": Expression.HAPPY.value,
+            "angry": Expression.ANGRY.value,
+            "sad": Expression.SAD.value,
+            "surprised": Expression.HIT.value,
+            "smug": Expression.SMUG.value,
+        }
+        if mood in expr_map:
+            self.model.pulse(expr_map[mood], 3.0)
+        action = str(getattr(reply, "action", "") or "").strip().lower()
+        if action in {"wave", "dance", "stretch", "jump", "shy", "bow"} and self._mode in {
+            Activity.IDLE.value,
+            Activity.SIT.value,
+            Activity.WALK.value,
+        }:
+            self.perform_action(action, 2.4)
+        self._spawn_hearts(2) if mood == "happy" else self._spawn_sparkles(2)
+        voice_kind = "angry" if mood == "angry" else "happy"
+        bubble_line = getattr(reply, "bubble_text", "") or str(getattr(reply, "text", ""))
+        self.say(bubble_line, priority=2, duration=5.0, voice_kind=voice_kind)
+
+    def celebrate_level_up(self, new_level: int, title: str, badge: str) -> None:
+        """Festive celebration when companion affection levels up."""
+
+        self.model.pulse(Expression.HAPPY.value, 4.2)
+        self._spawn_confetti(36)
+        self._spawn_hearts(5)
+        self._play_sfx("sparkle")
+        if self._mode in {Activity.IDLE.value, Activity.SIT.value, Activity.WALK.value}:
+            self.perform_action("jump", 2.2)
+        line = self.config.pick_line("level_up", fallback="pat")
+        self.say(
+            f"{badge} 亲密度升至 Lv.{new_level}「{title}」！{line}",
+            priority=2,
+            duration=5.5,
+            voice_kind="happy",
+        )
+
+    def trigger_health_reminder(self) -> bool:
+        """Gentle stretch + water break reminder when idle/available."""
+
+        if self._mode not in {Activity.IDLE.value, Activity.SIT.value, Activity.WALK.value}:
+            return False
+        self.perform_action("stretch", 2.8)
+        self._spawn_sparkles(4)
+        self._play_sfx("sparkle")
+        self.say(
+            self.config.pick_line("health_break", fallback="work"),
+            priority=1,
+            duration=5.5,
+            voice_kind="happy",
+        )
+        return True
+
+    def _spawn_music_note(self, *, symbol: str = "", count: int = 1) -> None:
+        hx, hy, hw, _hh = self.config.head_rect
+        cx = self._side + (hx + hw * 0.5) * self._pet_w
+        cy = self._top_space + max(0.0, hy) * self._pet_h
+        palette = ("#FF6B8B", "#7B68EE", "#38BDF8", "#F59E0B", "#34D399")
+        for _ in range(max(1, count)):
+            text = symbol or self._rng.choice(("🎵", "🎶"))
+            self._add_particle(
+                Particle(
+                    kind="note",
+                    x=cx + self._rng.uniform(-self._pet_w * 0.36, self._pet_w * 0.36),
+                    y=cy + self._rng.uniform(-12.0, 10.0),
+                    vx=self._rng.uniform(-18.0, 18.0),
+                    vy=self._rng.uniform(-44.0, -24.0),
+                    life=self._rng.uniform(1.1, 1.7),
+                    max_life=1.7,
+                    size=self._rng.uniform(13.0, 17.0),
+                    colour=QColor(self._rng.choice(palette)),
+                    text=text,
+                    phase=self._rng.uniform(0.0, math.tau),
                 )
             )
 
@@ -2032,7 +2202,7 @@ class PetWindow(QWidget):
                 particle.vx *= max(0.0, 1.0 - dt * 1.6)
                 particle.vy = min(particle.vy, 115.0)
                 particle.x += math.sin(particle.phase) * 24.0 * dt
-            if particle.kind in {"heart", "sparkle", "anger", "zzz"}:
+            if particle.kind in {"heart", "sparkle", "anger", "zzz", "note"}:
                 particle.vx *= 0.985
             alive.append(particle)
         self._particles = alive

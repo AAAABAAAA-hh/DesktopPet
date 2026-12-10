@@ -1100,6 +1100,52 @@ export function evaluateFramePose(ctx) {
       pose.headPitch += -0.09 * zonePulse;
       pose.headRoll += Math.sin(ctx.t * 4.6) * 0.12 * zonePulse;
       pose.hipY += 0.014 * zonePulse;
+    } else if (zone === 'dizzy') {
+      const spin = ctx.t * 10.5;
+      pose.headRoll += Math.sin(spin) * 0.24 * zonePulse;
+      pose.headYaw += Math.cos(spin) * 0.18 * zonePulse;
+      pose.spineRoll += Math.sin(spin - 0.5) * 0.08 * zonePulse;
+      pose.lArmDown = lerp(pose.lArmDown, 0.72, zonePulse * 0.75);
+      pose.rArmDown = lerp(pose.rArmDown, 0.72, zonePulse * 0.75);
+      pose.lArmFwd += 0.26 * zonePulse;
+      pose.rArmFwd += 0.26 * zonePulse;
+      pose.lElbowIn = lerp(pose.lElbowIn, 1.38, zonePulse * 0.75);
+      pose.rElbowIn = lerp(pose.rElbowIn, 1.38, zonePulse * 0.75);
+    }
+  }
+
+  // System audio music-rhythm groove layer (gentle beat-synced bob & sway)
+  const musicE = clamp(ctx.musicEnergy || 0, 0, 1);
+  const musicBeat = clamp(ctx.musicBeat || 0, 0, 1);
+  if (
+    ctx.musicActive &&
+    musicE > 0.04 &&
+    (ctx.mode === 'idle' || ctx.mode === 'sit') &&
+    !ctx.performName
+  ) {
+    const g = Math.min(1.0, musicE * 1.15);
+    const groove = Math.sin(ctx.t * 5.6);
+    const grooveLag = Math.sin(ctx.t * 5.6 - 0.55);
+    pose.hipX += groove * 0.032 * g;
+    pose.hipY += (-musicBeat * 0.032 + Math.abs(Math.cos(ctx.t * 5.6)) * 0.016) * g;
+    pose.spineRoll += -groove * 0.075 * g;
+    pose.spineYaw += groove * 0.11 * g;
+    pose.spineFwd += musicBeat * 0.045 * g;
+    pose.headPitch += (musicBeat * 0.12 - 0.02) * g;
+    pose.headRoll += grooveLag * 0.11 * g;
+    pose.lShoulderUp += (0.04 + groove * 0.06) * g;
+    pose.rShoulderUp += (0.04 - groove * 0.06) * g;
+    pose.lArmDown = lerp(pose.lArmDown, 0.96 - Math.max(0, groove) * 0.34, g * 0.75);
+    pose.rArmDown = lerp(pose.rArmDown, 0.96 - Math.max(0, -groove) * 0.34, g * 0.75);
+    pose.lArmFwd += (0.24 + musicBeat * 0.10) * g;
+    pose.rArmFwd += (0.24 + musicBeat * 0.10) * g;
+    pose.lElbowIn = lerp(pose.lElbowIn, 0.92 + Math.max(0, grooveLag) * 0.28, g * 0.75);
+    pose.rElbowIn = lerp(pose.rElbowIn, 0.92 + Math.max(0, -grooveLag) * 0.28, g * 0.75);
+    pose.lWristZ += -grooveLag * 0.16 * g;
+    pose.rWristZ += grooveLag * 0.16 * g;
+    if (ctx.mode === 'idle') {
+      pose.lKneeBack += musicBeat * 0.18 * g;
+      pose.rKneeBack += musicBeat * 0.18 * g;
     }
   }
 

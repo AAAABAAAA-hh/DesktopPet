@@ -14,6 +14,7 @@ from PyQt6.QtGui import QAction, QGuiApplication, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu
 
 from . import win32
+from .ai_chat import ChatCommand, CompanionChatService
 from .assets import CharacterAssets, CommonAssets, make_character_icon
 from .audio import SoundPlayer
 from .catalogs import load_animation_labels
@@ -26,15 +27,21 @@ from .config import (
     Settings,
     is_system_character,
 )
+from .dialogs.chat_dialog import PetChatDialog
 from .effects import MouseThief, RageOverlay, StickyNote
+from .music_meter import SystemMusicMonitor
 from .paths import (
     BUNDLED_ANIMATIONS_DIR,
     CHARACTERS_DIR,
+    DATA_DIR,
     ICON_FILE,
+    PROFILE_BACKUP_FILE,
+    PROFILE_FILE,
     SOUNDS_DIR,
     TTS_CACHE_DIR,
     USER_ANIMATIONS_DIR,
 )
+from .profile import CompanionProfile
 from .repository import CharacterRepository, posture_to_bust
 from .social import SocialCoordinator
 from .ui import AboutDialog, SettingsDialog
@@ -91,13 +98,26 @@ class PetManager(QObject):
         self._asset_cache: dict[str, CharacterAssets] = {}
         self._icon_cache: dict[str, QIcon] = {}
         self._settings_dialog: SettingsDialog | None = None
+        self._chat_dialog: PetChatDialog | None = None
         self._tray: TrayProtocol | None = None
         self._notes: list[StickyNote] = []
         self._overlays: list[RageOverlay] = []
         self._effect_timers: list[QTimer] = []
         self._last_activity_reaction = 0.0
+        self._last_music_xp = 0.0
+        self._last_health_reminder = time.monotonic()
         self._closed = False
         self._rng = random.Random()
+
+        # Cross-version unified companion progression profile (shared across installs/updates)
+        self.profile_path = PROFILE_FILE
+        self.profile_backup_path = PROFILE_BACKUP_FILE
+        self.profile = CompanionProfile.load_synced(
+            self.profile_path,
+            backup_path=self.profile_backup_path,
+            legacy_paths=(DATA_DIR / "profile.json",),
+        )
+        self.chat_service = CompanionChatService()
 
         self._mouse_thief = MouseThief(parent=self)
         self._watcher = ActivityWatcher(parent=self)
@@ -106,6 +126,17 @@ class PetManager(QObject):
         self._social_timer = QTimer(self)
         self._social_timer.setInterval(1600)
         self._social_timer.timeout.connect(self._tick_social)
+        self._music_monitor = SystemMusicMonitor(
+            is_self_playing=self.audio.is_voice_playing,
+            parent=self,
+        )
+        self._music_monitor.music_started.connect(self._on_music_started)
+        self._music_sync_timer = QTimer(self)
+        self._music_sync_timer.setInterval(70)
+        self._music_sync_timer.timeout.connect(self._sync_music_to_windows)
+        self._companion_timer = QTimer(self)
+        self._companion_timer.setInterval(60_000)
+        self._companion_timer.timeout.connect(self._tick_companion_minute)
         self._sync_watcher()
 
     # ------------------------------------------------------------------
@@ -152,6 +183,201 @@ class PetManager(QObject):
         elif not self._social_timer.isActive():
             self._social_timer.start()
 
+        if self._closed or not self.settings.music_dance_enabled or visible_count < 1:
+            self._music_monitor.stop()
+            self._music_sync_timer.stop()
+            for w in self._windows:
+                w.set_music_state(False, 0.0, 0.0)
+        else:
+            self._music_monitor.start()
+            if not self._music_sync_timer.isActive():
+                self._music_sync_timer.start()
+
+        if self._closed or visible_count < 1:
+            self._companion_timer.stop()
+        elif not self._companion_timer.isActive():
+            self._companion_timer.start()
+
+    def _sync_music_to_windows(self) -> None:
+        if self._closed:
+            return
+        active, energy, beat = self._music_monitor.state
+        for w in self._windows:
+            if w.isVisible():
+                w.set_music_state(active, energy, beat)
+            else:
+                w.set_music_state(False, 0.0, 0.0)
+
+    def _on_music_started(self) -> None:
+        if self._closed or not self.settings.music_dance_enabled:
+            return
+        target = self.active_window
+        if target is None or not target.isVisible():
+            return
+        if target.mode in {"idle", "sit"} and target._bubble is None:
+            target.say(
+                target.config.pick_line("music_dance", fallback="idle"),
+                priority=0,
+                duration=3.2,
+            )
+        now = time.monotonic()
+        if now - self._last_music_xp >= 180.0:
+            self._last_music_xp = now
+            self.record_companion_interaction(target, "dance", xp=4)
+
+    def _tick_companion_minute(self) -> None:
+        if self._closed:
+            return
+        changed = False
+        for w in self._windows:
+            if not w.isVisible():
+                continue
+            leveled = self.profile.add_companion_minutes(w.config.slug, 1.0)
+            changed = True
+            if leveled is not None:
+                prog = self.profile.for_character(w.config.slug)
+                w.celebrate_level_up(leveled, prog.title, prog.badge)
+        if changed:
+            self.save_profile()
+
+        if self.settings.health_reminder_enabled:
+            now = time.monotonic()
+            interval = max(15, int(self.settings.health_reminder_minutes)) * 60.0
+            if now - self._last_health_reminder >= interval:
+                target = self.active_window
+                if target is not None and target.isVisible() and target.trigger_health_reminder():
+                    self._last_health_reminder = now
+                    self.record_companion_interaction(target, "health_break", xp=4)
+
+    def save_profile(self) -> None:
+        try:
+            self.profile.save(self.profile_path, backup_path=self.profile_backup_path)
+        except Exception:
+            log.warning("保存跨版本养成档案失败", exc_info=True)
+
+    def record_companion_interaction(self, window: PetWindow, kind: str, *, xp: int = 0) -> None:
+        if self._closed:
+            return
+        leveled = self.profile.record_interaction(window.config.slug, kind, xp=xp)
+        self.save_profile()
+        if leveled is not None:
+            prog = self.profile.for_character(window.config.slug)
+            window.celebrate_level_up(leveled, prog.title, prog.badge)
+        self.update_tooltip()
+
+    def export_profile(self, dest_path: Path) -> None:
+        self.profile.save(Path(dest_path))
+
+    def import_merge_profile(self, src_path: Path) -> tuple[bool, str]:
+        other = CompanionProfile._read_one(Path(src_path))
+        if other is None:
+            return False, "文件不是有效的 Deskling 养成档案 JSON。"
+        self.profile.merge_from(other)
+        self.save_profile()
+        self.update_tooltip()
+        return True, f"已无损合并 {len(other.characters)} 位角色的养成记录并同步到跨版本档案！"
+
+    def show_chat(self, window: PetWindow | None = None) -> None:
+        if self._closed:
+            return
+        target = window or self.active_window
+        if target is None or not target.isVisible():
+            return
+        if self._chat_dialog is not None:
+            try:
+                self._chat_dialog.close()
+                self._chat_dialog.deleteLater()
+            except RuntimeError:
+                pass
+            self._chat_dialog = None
+        dlg = PetChatDialog(self, target)
+        dlg.finished.connect(lambda _res=0, d=dlg: self._chat_closed(d))
+        self._chat_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.focus_input()
+
+    def _chat_closed(self, dlg: PetChatDialog) -> None:
+        if self._chat_dialog is dlg:
+            self._chat_dialog = None
+
+    def foreground_activity_hint(self) -> str:
+        """Return a concise human-readable hint of the user's current foreground activity."""
+
+        if not self.settings.auto_watch:
+            return ""
+        cat = self._watcher.last_category
+        if cat == "work":
+            return "正在写代码、学习或办公"
+        if cat == "play":
+            return "正在看视频或玩游戏放松"
+        return ""
+
+    def execute_chat_command(self, window: PetWindow, cmd: ChatCommand) -> bool:
+        """Execute an actionable natural-language command issued via the chat box."""
+
+        if self._closed or cmd is None:
+            return False
+        kind = cmd.kind
+        if kind == "pomodoro":
+            window.start_pomodoro(max(1.0, min(90.0, float(cmd.value or 25.0))))
+            return True
+        if kind == "stop_pomodoro":
+            window.stop_studying()
+            return True
+        if kind == "sleep":
+            window.sleep_now(auto=False)
+            return True
+        if kind == "wake":
+            window.wake_up(by_user=True)
+            return True
+        if kind == "action" and cmd.target:
+            window.perform_action(cmd.target, 2.8)
+            return True
+        if kind == "remind":
+            delay_ms = int(max(5.0, min(14400.0, float(cmd.value or 60.0))) * 1000)
+            label = cmd.target or "时间到啦！"
+            win_ref = weakref.ref(window)
+
+            def _fire_reminder() -> None:
+                w = win_ref()
+                if w is None or self._closed:
+                    return
+                try:
+                    if not w.isVisible():
+                        w.show()
+                    w.raise_()
+                    w.perform_action("wave", 2.6)
+                    w._spawn_confetti(18)
+                    w._play_sfx("sparkle")
+                    w.say(f"⏰ 定时提醒：{label}", priority=2, duration=6.5, voice_kind="happy")
+                except RuntimeError:
+                    pass
+
+            self._schedule(delay_ms, _fire_reminder)
+            return True
+        if kind == "summon" and cmd.target:
+            kw = cmd.target.lower()
+            for char in self.characters:
+                if kw in char.name.lower() or kw in char.slug.lower():
+                    self.summon_character(char)
+                    return True
+            return False
+        if kind == "feed":
+            foods = list(self.catalog.foods.values())
+            if not foods:
+                return False
+            chosen = foods[0]
+            if cmd.target:
+                for item in foods:
+                    if cmd.target in item.name or cmd.target.lower() in item.id.lower():
+                        chosen = item
+                        break
+            window.feed_item(chosen)
+            return True
+        return False
+
     def _tick_social(self) -> None:
         if self._closed or not self.settings.social_enabled:
             return
@@ -188,8 +414,17 @@ class PetManager(QObject):
         self._closed = True
         self._watcher.stop()
         self._social_timer.stop()
+        self._music_monitor.stop()
+        self._music_sync_timer.stop()
+        self._companion_timer.stop()
         self._mouse_thief.stop()
         self._clear_mischief()
+        if self._chat_dialog is not None:
+            try:
+                self._chat_dialog.close()
+            except Exception:
+                pass
+            self._chat_dialog = None
         if self._settings_dialog is not None:
             try:
                 self._settings_dialog.close()
@@ -208,6 +443,7 @@ class PetManager(QObject):
             except Exception:
                 pass
         self.audio.shutdown()
+        self.save_profile()
         self.save_settings()
 
     def save_settings(self) -> None:
@@ -279,6 +515,8 @@ class PetManager(QObject):
         window.show()
         self.audio.sfx("summon")
         self.settings.last_character = character.slug
+        self.profile.check_in_today(character.slug)
+        self.save_profile()
         if first_ever:
             self.settings.first_run = False
             self.save_settings()
@@ -743,6 +981,22 @@ class PetManager(QObject):
         self.save_settings()
         self._update_tray()
 
+    def set_music_dance_enabled(self, enabled: bool) -> None:
+        self.settings.music_dance_enabled = bool(enabled)
+        self._sync_watcher()
+        self.save_settings()
+        self._update_tray()
+
+    def set_health_reminder_enabled(self, enabled: bool) -> None:
+        self.settings.health_reminder_enabled = bool(enabled)
+        self._last_health_reminder = time.monotonic()
+        self.save_settings()
+        self._update_tray()
+
+    def set_health_reminder_minutes(self, minutes: int) -> None:
+        self.settings.health_reminder_minutes = max(15, min(180, int(minutes)))
+        self.save_settings()
+
     def apply_face_rig(self, slug: str, face_rig: dict[str, Any] | None) -> None:
         """Hot-push calibrated 2.5D face landmarks to a live window if open."""
 
@@ -979,9 +1233,15 @@ class PetManager(QObject):
         header = QAction(self.character_icon(window.config), f"{window.config.name} · {window.config.subtitle}", menu)
         header.setEnabled(False)
         menu.addAction(header)
+        prog = self.profile.for_character(window.config.slug)
+        affection = menu.addAction(f"   {prog.summary_text()} · 打卡 {max(1, prog.streak_days)} 天")
+        affection.setEnabled(False)
         status = menu.addAction(f"   {window.model.stat_line()}")
         status.setEnabled(False)
         menu.addSeparator()
+
+        chat_act = menu.addAction(f"💬 和 {window.config.name} 聊天…")
+        chat_act.triggered.connect(lambda _=False, w=window: QTimer.singleShot(0, lambda: self.show_chat(w)))
 
         pat = menu.addAction("摸摸头（滚轮也能摸）")
         pat.triggered.connect(lambda _=False, w=window: w.pat(force=True))

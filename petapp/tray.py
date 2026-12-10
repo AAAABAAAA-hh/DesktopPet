@@ -115,6 +115,8 @@ class TrayController:
         else:
             self.menu.addAction(self._action("召唤一位同学", self.manager.start))
         self.menu.addAction(self._action("⚙️ 偏好设置…", self.manager.show_settings))
+        chat = self._action("💬 和当前桌宠聊天…", self.manager.show_chat, enabled=count > 0)
+        self.menu.addAction(chat)
 
         summon_menu = self._new_submenu("召唤同学到桌面")
         if not self.manager.characters:
@@ -220,6 +222,23 @@ class TrayController:
             tooltip="两只桌宠在桌面走近时自动互相打招呼、挥手互动。",
         )
         self.menu.addAction(social)
+        music = self._action(
+            "🎵 听歌律动起舞",
+            self.manager.set_music_dance_enabled,
+            checkable=True,
+            checked=self.manager.settings.music_dance_enabled,
+            enabled=win32.IS_WINDOWS,
+            tooltip="只读监测系统播放电平，放音乐时桌宠自动踩点点头摇摆。",
+        )
+        self.menu.addAction(music)
+        health = self._action(
+            "💧 喝水 / 久坐提醒",
+            self.manager.set_health_reminder_enabled,
+            checkable=True,
+            checked=self.manager.settings.health_reminder_enabled,
+            tooltip="定时伸懒腰并语音提醒喝水、活动肩颈（可在偏好设置调节间隔）。",
+        )
+        self.menu.addAction(health)
         tts = self._action(
             "🗣️ 真人语音朗读 (TTS)",
             self.manager.set_tts_enabled,
