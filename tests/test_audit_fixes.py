@@ -206,7 +206,7 @@ class SecurityAndServerTests(unittest.TestCase):
             self.assertFalse(cfg.is_system)
             self.assertIsNone(cfg.layer_path("head"))
             self.assertFalse(cfg.has_dedicated_pose("sit"))
-            self.assertEqual(cfg.pose_path("sit"), char_dir / "body.png")
+            self.assertEqual(cfg.pose_path("sit").resolve(), (char_dir / "body.png").resolve())
 
 
 class CoreFixesTests(unittest.TestCase):
