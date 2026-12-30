@@ -4,6 +4,8 @@
 
 ![桌面预览](screenshots/preview_v42.png)
 
+> 🎬 **官方概念宣传片（60s 高清 MP4）**：[点击观看 / 下载 Deskling 4.0 宣传片](https://github.com/AAAABAAAA-hh/DesktopPet/releases/download/v4.2.0/Deskling-v4.2-Promo.mp4)
+
 > **项目状态说明**：本项目已完成 v4.2.0 全部核心功能开发并正式归档（Archived / Maintenance-Complete）。开源仓库中的所有内置角色、动作、饰品与台词均为 100% 原创或 CC0 / MIT 开源素材，不含任何第三方受版权保护的动漫/品牌 IP；用户仍可通过本地 `private_characters/` 目录或拖入 `.vrm` / `.glb` / Live2D / `.deskling` 包自由导入私人角色。
 
 ---
