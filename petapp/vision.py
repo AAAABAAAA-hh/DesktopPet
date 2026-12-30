@@ -277,8 +277,8 @@ def face_centred_box(
     width, height = image_size
     if face_bbox is not None and not face_bbox.isEmpty():
         cx = face_bbox.center().x()
-        cy = face_bbox.center().y()
-        side = max(face_bbox.width(), face_bbox.height()) * (1.0 + margin)
+        cy: float = float(face_bbox.center().y())
+        side: float = float(max(face_bbox.width(), face_bbox.height())) * (1.0 + margin)
     else:
         if head_bbox.isEmpty():
             head_bbox = QRect(0, 0, width, height)
@@ -286,14 +286,14 @@ def face_centred_box(
         # A head bbox starts at the hair/hat; the face is normally in the
         # lower-middle.  Bias down so the fallback does not frame the forehead
         # or the door/wall behind the hair.
-        cy = head_bbox.top() + head_bbox.height() * 0.66
-        side = min(head_bbox.width(), head_bbox.height()) * 0.68
-    side = max(24, int(round(min(side, min(width, height)))))
-    left = int(round(cx - side / 2))
-    top = int(round(cy - side / 2))
-    left = max(0, min(width - side, left))
-    top = max(0, min(height - side, top))
-    return QRect(left, top, side, side)
+        cy = float(head_bbox.top()) + head_bbox.height() * 0.66
+        side = float(min(head_bbox.width(), head_bbox.height())) * 0.68
+    side_i = max(24, int(round(min(side, float(min(width, height))))))
+    left = int(round(cx - side_i / 2))
+    top = int(round(cy - side_i / 2))
+    left = max(0, min(width - side_i, left))
+    top = max(0, min(height - side_i, top))
+    return QRect(left, top, side_i, side_i)
 
 
 def _sample_skin_and_lash_colors(

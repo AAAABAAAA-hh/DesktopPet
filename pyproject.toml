@@ -22,8 +22,12 @@ warn_unused_ignores = false
 check_untyped_defs = true
 
 [[tool.mypy.overrides]]
+module = ["PyQt6.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
 module = [
-    "PyQt6.*",
     "cv2.*",
     "PIL.*",
     "numpy.*",

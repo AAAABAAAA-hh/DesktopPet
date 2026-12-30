@@ -2,7 +2,7 @@
 
 一个基于 **PyQt6 + Three.js (`@pixiv/three-vrm`)** 的 Windows 透明置顶桌面宠物应用：支持 **3D VRM / GLB、Live2D 与 2.5D 立体立绘** 角色，内置 100% 原创 3D 角色与 6 骨动态尾巴、真人神经语音与 30Hz 实时口型同步、免解锁 3D 衣橱与饰品、多模态 AI 陪伴与长期记忆、番茄钟专注撒花、听歌律动与打字陪敲。
 
-![桌面预览](screenshots/preview_v2.png)
+![桌面预览](screenshots/preview_v42.png)
 
 > **项目状态说明**：本项目已完成 v4.2.0 全部核心功能开发并正式归档（Archived / Maintenance-Complete）。开源仓库中的所有内置角色、动作、饰品与台词均为 100% 原创或 CC0 / MIT 开源素材，不含任何第三方受版权保护的动漫/品牌 IP；用户仍可通过本地 `private_characters/` 目录或拖入 `.vrm` / `.glb` / Live2D / `.deskling` 包自由导入私人角色。
 
