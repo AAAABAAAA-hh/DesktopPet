@@ -49,6 +49,9 @@ jobs:
           pytest -q
 
       - name: Build portable Windows folder & zip
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
         run: python tools/build_exe.py --zip
 
       - name: Upload artifact
