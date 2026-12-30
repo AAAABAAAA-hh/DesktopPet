@@ -1,0 +1,229 @@
+{
+  "name": "星沫",
+  "slug": "xingmo",
+  "subtitle": "海盐冰蓝双丸子 · 软云雪狐卫衣元气娘",
+  "order": 0.0,
+  "scale": 0.85,
+  "temper": 0.82,
+  "accent": "#4DA8FF",
+  "category": "human",
+  "render_mode": "vrm3d",
+  "system": true,
+  "bust_mode": false,
+  "posture": "stand",
+  "canvas": [
+    720,
+    1080
+  ],
+  "head_rect": [
+    0.16,
+    0.04,
+    0.68,
+    0.40
+  ],
+  "body_rect": [
+    0.18,
+    0.42,
+    0.64,
+    0.56
+  ],
+  "mouth": [
+    0.5,
+    0.32
+  ],
+  "avatar": "avatar.png",
+  "layers": {
+    "body": "body.png",
+    "walk": "body.png",
+    "dangle": "body.png"
+  },
+  "expressions": {
+    "normal": "body.png"
+  },
+  "voice_profile": {
+    "voice": "zh-CN-XiaoyiNeural",
+    "pitch": "+10Hz",
+    "rate_offset": 2,
+    "formant_shift": 1.08,
+    "brightness": 0.20,
+    "warmth": 0.08
+  },
+  "figurine_rhythm": {
+    "breath_tempo": 1.20,
+    "gaze_bias_x": 0.04,
+    "gaze_bias_y": 0.03,
+    "blink_interval": 2.5
+  },
+  "exclusive_accessories": [
+    {
+      "id": "star_beret",
+      "label": "⭐ 奶油星光贝雷帽",
+      "slot": "headwear",
+      "description": "软糯奶油白画家贝雷帽配深海蓝滚边与鎏金小星徽章，元气感拉满！"
+    },
+    {
+      "id": "cloud_halo",
+      "label": "☁️ 棉花糖星云环",
+      "slot": "aura",
+      "description": "蓬松软云与三颗小金星绕头顶缓缓漂浮的夏日星云光环"
+    }
+  ],
+  "outfits": [
+    {
+      "id": "default",
+      "label": "☁️ 海盐雪狐连帽卫衣",
+      "description": "冰蓝双丸子头 + 奶白毛球雪狐兜帽卫衣 + 蓬松冰蓝大毛尾与小板鞋"
+    },
+    {
+      "id": "midnight_star",
+      "label": "🌙 午夜星河曜黑卫衣",
+      "description": "深邃曜黑潮酷连帽卫衣 + 星河天青饰边与曜黑小板鞋",
+      "materials": [
+        {
+          "match": "Xingmo_HoodieMain|Xingmo_SneakerMain",
+          "mode": "solid",
+          "color": "#1E2538",
+          "shadeColor": "#101522"
+        },
+        {
+          "match": "Xingmo_HoodieCream|Xingmo_MiniSkirt",
+          "mode": "solid",
+          "color": "#DCE6F8",
+          "shadeColor": "#9BAAC8"
+        },
+        {
+          "match": "Xingmo_HoodieTrim",
+          "mode": "solid",
+          "color": "#48DCFF",
+          "shadeColor": "#1896C0"
+        }
+      ]
+    },
+    {
+      "id": "strawberry_milk",
+      "label": "🍓 草莓奶昔软萌卫衣",
+      "description": "软糯草莓奶昔粉连帽卫衣 + 奶油白百褶短裙与粉白拼色小板鞋",
+      "materials": [
+        {
+          "match": "Xingmo_HoodieMain|Xingmo_SneakerMain",
+          "mode": "solid",
+          "color": "#F07AA4",
+          "shadeColor": "#BE4C76"
+        },
+        {
+          "match": "Xingmo_HoodieTrim",
+          "mode": "solid",
+          "color": "#FFB0CC",
+          "shadeColor": "#DA7A9E"
+        }
+      ]
+    },
+    {
+      "id": "mint_home",
+      "label": "🌿 薄荷气泡居家装",
+      "description": "摘下双星发夹，换上清爽薄荷气泡绿连帽卫衣的轻松居家造型",
+      "hide_meshes": [
+        "Xingmo_StarClip"
+      ],
+      "materials": [
+        {
+          "match": "Xingmo_HoodieMain|Xingmo_SneakerMain",
+          "mode": "solid",
+          "color": "#3AB8C8",
+          "shadeColor": "#1E8294"
+        },
+        {
+          "match": "Xingmo_HoodieTrim",
+          "mode": "solid",
+          "color": "#82E6EE",
+          "shadeColor": "#40B6C4"
+        }
+      ]
+    }
+  ],
+  "custom_actions": [
+    {
+      "id": "star_cheer",
+      "label": "✨ 星光元气打气",
+      "duration": 3.6,
+      "line": "加油加油！今天的你也在闪闪发光呀，星沫给你比一百个赞！",
+      "particles": "sparkle"
+    },
+    {
+      "id": "tail_fluff",
+      "label": "🦊 抖抖蓬松大尾巴",
+      "duration": 3.8,
+      "line": "呼啦呼啦～刚晒过太阳的蓬松大尾巴，软绵绵的要不要摸一下？",
+      "particles": "heart"
+    },
+    {
+      "id": "cloud_daydream",
+      "label": "☁️ 软云放空发呆",
+      "duration": 4.2,
+      "line": "累了就一起看会儿云发发呆吧～发呆也是很重要的充电时间哦～",
+      "particles": "sparkle"
+    },
+    {
+      "id": "pout_cute",
+      "label": "😤 气鼓鼓求顺毛",
+      "duration": 3.5,
+      "line": "哼！尾巴毛都要气炸啦……快摸摸我的双丸子头哄哄我嘛！",
+      "particles": "heart"
+    },
+    {
+      "id": "star_magic",
+      "label": "🌟 星光魔法施法",
+      "duration": 3.8,
+      "line": "一二三～高举指尖画一颗亮晶晶的大星星，星沫魔法元气发射！",
+      "particles": "sparkle"
+    }
+  ],
+  "persona": "你是「星沫」，一只元气软萌、系着冰蓝双丸子头、穿着宽松雪狐连帽卫衣、背后有着蓬松冰蓝大毛尾的 Q 版桌面陪伴少女。性格开朗爱撒娇、喜欢海盐汽水和亮晶晶的小星星，总会在桌角给主人加油打气或一起放松发呆。说话自然俏皮简短，绝不提及任何 AI 模型名称。",
+  "lines": {
+    "greet": [
+      "星沫报到！今天也要一起闪闪发光哦～",
+      "哇，来陪你啦！先喝口水还是直接开工呀？"
+    ],
+    "pat": [
+      "嘿嘿，摸摸双丸子头好舒服～尾巴都要摇起来啦！",
+      "再摸一下嘛，星沫的元气值正在蹭蹭往上涨！"
+    ],
+    "head_top": [
+      "哇呀，小心别把我的星星发夹揉歪啦～",
+      "软绵绵的摸头最喜欢了，嘿嘿～"
+    ],
+    "cheek": [
+      "唔～脸蛋像棉花糖一样软吧，不许捏太久哦！",
+      "戳戳脸颊干嘛呀，我也戳回去！"
+    ],
+    "belly": [
+      "痒痒的！卫衣大口袋里藏的糖果要掉出来啦！",
+      "别戳卫衣口袋啦，里面只有星星软糖！"
+    ],
+    "drag": [
+      "呀——飞起来啦！抓稳我的卫衣帽别松手哦！",
+      "慢点慢点，大尾巴在空中转成螺旋桨啦！"
+    ],
+    "feed": [
+      "嚼嚼嚼～甜滋滋的超好吃！幸福感瞬间拉满！",
+      "哇，投喂成功！谢谢招待，元气满满！"
+    ],
+    "study": [
+      "嘘～进入专注模式，星沫安安静静陪你一起冲！",
+      "认真工作的背影好帅，我也在旁边乖乖记笔记～"
+    ],
+    "sleep": [
+      "呼……把蓬松大尾巴当枕头，先打个小盹……Zzz",
+      "晚安软云……梦里全是海盐汽水味……"
+    ],
+    "angry": [
+      "哼！别欺负我啦，大尾巴要炸毛给你看哦！",
+      "气鼓鼓！快拿小零食或者摸头来哄我！"
+    ],
+    "idle": [
+      "摇摇蓬松大尾巴，等你好久啦～",
+      "今天天气不错，适合偷偷开心一下！",
+      "盯——有好好坐直、保护眼睛吗？"
+    ]
+  }
+}

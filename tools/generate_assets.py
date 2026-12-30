@@ -130,7 +130,7 @@ def _crunch(seed: int = 9) -> list[float]:
     rng = random.Random(seed)
     rate = 22050
     out: list[float] = []
-    for burst in range(4):
+    for _burst in range(4):
         count = int(rate * rng.uniform(0.04, 0.08))
         for i in range(count):
             t = i / rate

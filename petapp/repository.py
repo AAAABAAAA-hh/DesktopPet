@@ -92,6 +92,7 @@ class CharacterRepository:
             image_api_key=settings.image_api_key,
             image_api_base=settings.image_api_base,
             image_api_model=settings.image_api_model,
+            use_blender_rig=bool(getattr(settings, "use_blender_rig", False)),
             progress_cb=progress_cb,
         )
 
@@ -178,6 +179,28 @@ class CharacterRepository:
         )
 
         mode = str(generation_mode or "").strip()
+        breed_variant = ""
+        semantic_label = ""
+        if mode == "auto_3d":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于智能 3D 重建的原图。")
+            from . import subject_classifier
+
+            if progress_cb:
+                progress_cb("正在通过视觉 AI 识别角色主体（人物 / 各类萌宠）…")
+            cls_res = subject_classifier.classify_subject(
+                source_img,
+                source_path=source_img,
+                name=character.name,
+            )
+            mode = cls_res.recommended_mode
+            breed_variant = cls_res.breed_variant
+            semantic_label = cls_res.semantic_label
+            if progress_cb:
+                progress_cb(
+                    f"已识别为{cls_res.label_zh}（置信度 {int(round(cls_res.confidence * 100))}%），正在构建对应 3D 模型…"
+                )
+
         if mode == "2d":
             (folder / "model.vrm").unlink(missing_ok=True)
             (folder / "model.glb").unlink(missing_ok=True)
@@ -200,6 +223,90 @@ class CharacterRepository:
                 encoding="utf-8",
             )
             raw["render_mode"] = "2d"
+        elif mode == "reconstruct_vrm":
+            if source_img is None:
+                raise ValueError("该角色缺少可用于 3D VRM 重建的原图。")
+            from . import vrm_reconstructor
+
+            img = packager.load_photo(source_img)
+            cutout, _sticker, _method = packager._prepare_subject(img, True)
+            canvas, _content = packager._place_on_canvas(cutout)
+            vrm_info = vrm_reconstructor.reconstruct_humanoid_vrm(
+                canvas,
+                folder / "model.vrm",
+                title=character.name,
+                progress_cb=progress_cb,
+            )
+            (folder / "model.glb").unlink(missing_ok=True)
+            (folder / "anime25d.json").unlink(missing_ok=True)
+            raw["render_mode"] = "vrm3d"
+            raw["category"] = "human"
+            raw["reconstruct_info"] = vrm_info
+        elif mode in {
+            "reconstruct_pet3d",
+            "reconstruct_dog3d",
+            "reconstruct_cat3d",
+            "reconstruct_fox3d",
+            "reconstruct_penguin3d",
+            "reconstruct_rabbit3d",
+            "reconstruct_panda3d",
+            "reconstruct_bear3d",
+            "reconstruct_bird3d",
+        }:
+            if source_img is None:
+                raise ValueError("该角色缺少可用于 3D 萌宠重建的原图。")
+            from . import pet3d_reconstructor
+
+            img = packager.load_photo(source_img)
+            cutout, _sticker, _method = packager._prepare_subject(img, True)
+            canvas, _content = packager._place_on_canvas(cutout)
+            if mode != "reconstruct_pet3d" and mode.startswith("reconstruct_") and mode.endswith("3d"):
+                sp_hint = mode[len("reconstruct_") : -len("3d")]
+            else:
+                sp_hint = pet3d_reconstructor.infer_species_hint(character.name, character.slug)
+            pet_info = pet3d_reconstructor.reconstruct_quadruped_glb(
+                canvas,
+                folder / "model.glb",
+                species_hint=sp_hint,
+                breed_variant=breed_variant,
+                semantic_label=semantic_label,
+                use_blender_rig=bool(getattr(settings, "use_blender_rig", False)),
+                progress_cb=progress_cb,
+            )
+            (folder / "model.vrm").unlink(missing_ok=True)
+            (folder / "anime25d.json").unlink(missing_ok=True)
+            raw["render_mode"] = "glb3d"
+            raw["category"] = "animal"
+            raw["reconstruct_info"] = pet_info
+        elif mode in {"local_mesh3d", "local_anime_mesh3d"}:
+            if source_img is None:
+                raise ValueError("该角色缺少可用于真 3D 建模的原图。")
+            from . import ai_recreate, mesh3d
+
+            img = packager.load_photo(source_img)
+            cutout, _sticker, _method = packager._prepare_subject(img, True)
+            if mode == "local_anime_mesh3d":
+                if progress_cb:
+                    progress_cb("正在本地 AI 二次元幻化…")
+                cutout = ai_recreate.stylize_anime(cutout, style="shinkai")
+            canvas, _content = packager._place_on_canvas(cutout)
+            geometry = packager._measure_layers(canvas)
+            head_layer, body_layer = packager._slice_layers(canvas, geometry)
+            head_bbox = packager._alpha_bbox(head_layer)
+            avatar = packager._avatar_image(canvas, head_bbox)
+            canvas.save(str(folder / "body_full.png"), "PNG")
+            head_layer.save(str(folder / "head.png"), "PNG")
+            body_layer.save(str(folder / "body.png"), "PNG")
+            avatar.save(str(folder / "avatar.png"), "PNG")
+            mesh_info = mesh3d.build_volumetric_glb_from_image(
+                canvas,
+                folder / "model.glb",
+                progress_cb=progress_cb,
+            )
+            (folder / "model.vrm").unlink(missing_ok=True)
+            (folder / "anime25d.json").unlink(missing_ok=True)
+            raw["render_mode"] = "glb3d"
+            raw["mesh3d_info"] = mesh_info
         elif mode == "local_anime25d":
             if source_img is None:
                 raise ValueError("该角色缺少可用于二次元重绘的原图。")

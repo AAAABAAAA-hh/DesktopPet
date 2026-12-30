@@ -11,7 +11,6 @@ from typing import Any, Iterable
 
 from PyQt6.QtCore import QFileInfo, QPoint, QPointF, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QColor,
     QCursor,
     QDragEnterEvent,
     QDropEvent,
@@ -23,7 +22,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QFileIconProvider, QWidget
 
-from . import win32
+from . import win32, window_effects
 from .assets import CharacterAssets, CommonAssets
 from .audio import SoundPlayer
 from .config import (
@@ -54,6 +53,7 @@ from .renderer import (
     compute_3d_viewport_padding,
     create_renderer,
 )
+from .profile import hidden_action_by_id
 from .rig import RagdollRig, RigPose
 from .web3d_view import Web3DPetView
 
@@ -219,6 +219,11 @@ class PetWindow(QWidget):
         self._music_energy = 0.0
         self._music_beat = 0.0
         self._next_music_note = 0.0
+        self._typing_active = False
+        self._typing_cadence = 0.0
+        self._typing_pulse = 0.0
+        self._edge_peek_side = 0
+        self._edge_peek_until = 0.0
         self._shake_last_x = 0.0
         self._shake_last_dir = 0
         self._shake_flips = 0
@@ -281,6 +286,12 @@ class PetWindow(QWidget):
         )
         if self._renderer.web3d_view is not None:
             self._renderer.web3d_view.render_failed.connect(self._fallback_to_2d_renderer)
+        active_outfit_fn = getattr(self.manager, "active_outfit_payload", None)
+        if callable(active_outfit_fn):
+            try:
+                self._renderer.set_outfit(active_outfit_fn(config.slug), animate=False)
+            except Exception:
+                pass
         self._apply_layout_metrics()
 
         self._accessories: tuple[str, ...] = (
@@ -980,6 +991,29 @@ class PetWindow(QWidget):
             self._spawn_music_note()
             self._next_music_note = now + self._rng.uniform(1.1, 1.9)
 
+        active_acc_fn = getattr(self.manager, "active_affection_accessories", None)
+        affection_accs = (
+            list(active_acc_fn(self.config.slug))
+            if callable(active_acc_fn)
+            else []
+        )
+        mesh_ovr_fn = getattr(self.manager, "active_mesh_overrides", None)
+        mesh_overrides = (
+            dict(mesh_ovr_fn(self.config.slug))
+            if callable(mesh_ovr_fn)
+            else {}
+        )
+        head_gain = float(getattr(self.settings, "head_track_gain", 1.0))
+        spine_gain = float(getattr(self.settings, "spine_sway_gain", 1.0))
+        wind_gain = float(getattr(self.settings, "wind_strength", 1.0))
+        rhythm_raw = self.config.raw.get("figurine_rhythm")
+        rhythm = rhythm_raw if isinstance(rhythm_raw, dict) else {}
+
+        raw_micro = rhythm.get("micro_interval", 9.0)
+        if isinstance(raw_micro, (list, tuple)) and raw_micro:
+            micro_interval = sum(float(v) for v in raw_micro) / len(raw_micro)
+        else:
+            micro_interval = float(raw_micro)
         self._renderer.push_state(
             {
                 "mode": "sleep" if not self.model.awake() else self._mode,
@@ -1007,11 +1041,25 @@ class PetWindow(QWidget):
                 "musicActive": bool(self._music_active),
                 "musicEnergy": round(float(self._music_energy), 3),
                 "musicBeat": round(float(self._music_beat), 3),
+                "typingActive": bool(self._typing_active),
+                "typingCadence": round(float(self._typing_cadence), 3),
+                "typingPulse": round(float(self._typing_pulse), 3),
+                "edgePeek": int(self._edge_peek_side),
                 "perched": bool(self._perch_hwnd),
                 "petHeight": int(self._pet_h),
                 "interactionZone": self._interaction_zone,
                 "interactionPulse": round(float(self._interaction_pulse), 3),
                 "interactionSide": int(self._interaction_side),
+                "headTrackGain": round(head_gain, 2),
+                "spineSwayGain": round(spine_gain, 2),
+                "windStrength": round(wind_gain, 2),
+                "idleTempo": round(float(rhythm.get("breath_tempo", 1.0)), 2),
+                "gazeBiasX": round(float(rhythm.get("gaze_bias_x", 0.0)), 3),
+                "gazeBiasY": round(float(rhythm.get("gaze_bias_y", 0.0)), 3),
+                "blinkInterval": round(float(rhythm.get("blink_interval", 3.2)), 2),
+                "microInterval": round(micro_interval, 2),
+                "affectionAccessories": affection_accs,
+                "meshOverrides": mesh_overrides,
             }
         )
 
@@ -1037,7 +1085,7 @@ class PetWindow(QWidget):
             self._hint_due = time.monotonic() + 5.6
 
     def perform_action(self, action_name: str, duration: float = 2.8) -> None:
-        """Play a full-body 3D performance animation (wave/dance/stretch/jump/shy/bow)."""
+        """Play a full-body 3D performance animation (standard or character-exclusive VRMA)."""
         labels = {
             "wave": "嗨！看到我挥手了吗～",
             "dance": "转个圈跳支舞给你看！♪",
@@ -1046,18 +1094,56 @@ class PetWindow(QWidget):
             "shy": "唔……别一直盯着我看啦。",
             "bow": "谢谢你的陪伴，请多指教！",
         }
+        custom_entry: dict[str, Any] | None = None
+        raw_custom = self.config.raw.get("custom_actions")
+        if isinstance(raw_custom, list):
+            for item in raw_custom:
+                if isinstance(item, dict) and str(item.get("id") or "").strip() == action_name:
+                    custom_entry = item
+                    break
+        hidden_act = hidden_action_by_id(action_name)
+        if custom_entry is not None and "duration" in custom_entry:
+            try:
+                duration = max(1.5, float(custom_entry["duration"]))
+            except (TypeError, ValueError):
+                pass
+        elif hidden_act is not None:
+            duration = max(duration, hidden_act.duration)
         self._interrupt_autonomy()
         if self._mode in {Activity.SLEEP.value, Activity.SIT.value}:
             self._set_mode(Activity.IDLE.value)
         self._renderer.trigger_action(action_name, duration)
         self._tap_bounce.trigger(time.monotonic(), 0.7)
-        if action_name in {"dance", "jump", "wave"}:
-            self._spawn_sparkles(4)
-        elif action_name in {"shy", "bow"}:
-            self._spawn_hearts(3)
-        line = labels.get(action_name)
+        particles = (
+            str(custom_entry.get("particles", "")).lower()
+            if custom_entry
+            else (hidden_act.particles if hidden_act is not None else "")
+        )
+        if particles == "confetti" or action_name == "change_outfit":
+            self._spawn_confetti(20 if action_name == "change_outfit" else 24)
+            self._spawn_sparkles(8 if action_name == "change_outfit" else 4)
+        elif particles == "heart" or action_name in {"shy", "bow", "greet", "heart_pose"}:
+            self._spawn_hearts(4)
+        elif particles in {"sparkle", "music"} or action_name in {
+            "dance",
+            "idol_dance",
+            "sing",
+            "jump",
+            "wave",
+            "baozi",
+            "spin_twirl",
+            "equip_headwear",
+            "equip_eyewear",
+            "equip_aura",
+        }:
+            self._spawn_sparkles(5)
+        line = str(custom_entry.get("line") or "").strip() if custom_entry else ""
+        if not line and hidden_act is not None:
+            line = hidden_act.line
+        if not line:
+            line = labels.get(action_name, "")
         if line:
-            self.say(line, priority=1, voice_kind="happy")
+            self.say(line, priority=1, voice_kind=action_name)
         self.update()
 
     def pat(self, *, force: bool = False, quiet: bool = False) -> None:
@@ -1083,7 +1169,7 @@ class PetWindow(QWidget):
             if callable(recorder):
                 recorder(self, "pat", xp=3)
         if force or self._bubble is None or self._pat_count % 3 == 1:
-            self.say(self.config.pick_line("pat"), priority=1, voice_kind="happy")
+            self.say(self.config.pick_line("pat"), priority=1, voice_kind="pat")
         self._play_sfx("pat")
         self._notify_stats()
         self.update()
@@ -1135,7 +1221,7 @@ class PetWindow(QWidget):
         self._spawn_hearts(1)
         self._play_sfx("pop")
         if not self._register_click():
-            self.say(self.config.pick_line("belly"), priority=1, voice_kind="happy")
+            self.say(self.config.pick_line("belly"), priority=1, voice_kind="pat")
         self._notify_stats()
         self.update()
 
@@ -1151,7 +1237,7 @@ class PetWindow(QWidget):
         self._tap_bounce.trigger(time.monotonic(), strength=0.45)
         self.pat(force=True)
         if self._bubble is None or self._pat_count % 2 == 1:
-            self.say(self.config.pick_line("head_top"), priority=1, voice_kind="happy")
+            self.say(self.config.pick_line("head_top"), priority=1, voice_kind="pat")
 
     def _register_click(self, now: float | None = None) -> bool:
         """Bounce the sprite and return True when this click made a combo."""
@@ -1209,7 +1295,7 @@ class PetWindow(QWidget):
             line = self._note_anger_rise(anger_before) or "嘶——辣辣辣！这是化学武器吧！"
             self.say(line, priority=2, voice_kind="angry")
         else:
-            self.say(self.config.pick_line("feed"), priority=1, voice_kind="happy")
+            self.say(self.config.pick_line("feed"), priority=1, voice_kind="eat")
         recorder = getattr(self.manager, "record_companion_interaction", None)
         if callable(recorder):
             recorder(self, "feed", xp=6)
@@ -1294,7 +1380,7 @@ class PetWindow(QWidget):
         if not auto:
             self.say(self.config.pick_line("sleep"), priority=1, voice_kind="sleep")
         else:
-            self.say(self.config.pick_line("sleep"), priority=0)
+            self.say(self.config.pick_line("sleep"), priority=0, voice_kind="sleep")
         self._play_sfx("sparkle")
         self._notify_stats()
 
@@ -1312,6 +1398,13 @@ class PetWindow(QWidget):
         """Hot-apply calibrated 2.5D face landmarks to the active renderer."""
 
         self._renderer.set_face_rig(face_rig)
+
+    def set_outfit(
+        self, outfit_payload: dict[str, Any] | None, *, animate: bool = True
+    ) -> None:
+        """Apply a 3D outfit/costume preset to the live renderer."""
+
+        self._renderer.set_outfit(outfit_payload, animate=animate)
 
     def face_towards_x(self, target_global_x: float) -> None:
         """Orient the pet toward a horizontal screen coordinate (used for social encounters)."""
@@ -1355,6 +1448,11 @@ class PetWindow(QWidget):
         self._music_energy = 0.0
         self._music_beat = 0.0
         self._next_music_note = 0.0
+        self._typing_active = False
+        self._typing_cadence = 0.0
+        self._typing_pulse = 0.0
+        self._edge_peek_side = 0
+        self._edge_peek_until = 0.0
         self._shake_last_x = 0.0
         self._shake_last_dir = 0
         self._shake_flips = 0
@@ -1364,10 +1462,10 @@ class PetWindow(QWidget):
         if pomodoro:
             mins = max(1, int(round(self._study_total / 60.0)))
             line = self.config.pick_line("pomodoro_start", fallback="study")
-            self.say(f"{line}（{mins} 分钟）", priority=1, duration=3.8, voice_kind="happy")
+            self.say(f"{line}（{mins} 分钟）", priority=1, duration=3.8, voice_kind="study")
             self._spawn_sparkles(4)
         else:
-            self.say(self.config.pick_line("study"), priority=1)
+            self.say(self.config.pick_line("study"), priority=1, voice_kind="study")
             self._spawn_sparkles(2)
         self._play_sfx("sparkle")
 
@@ -1550,14 +1648,21 @@ class PetWindow(QWidget):
                 spoken_tts = bool(self.audio.speak_tts(self.config, text))
             except Exception:
                 log.debug("tts playback failed", exc_info=True)
-        if voice_kind and not spoken_tts:
-            self._play_voice(voice_kind)
+        if not spoken_tts:
+            if voice_kind:
+                self._play_voice(voice_kind, text=text)
+            elif (
+                self.audio is not None
+                and self.settings.sound_enabled
+                and self.audio.has_manifest_clip(self.config, text)
+            ):
+                self._play_voice("poke", text=text)
         self.update()
 
-    def _play_voice(self, kind: str) -> None:
+    def _play_voice(self, kind: str, *, text: str = "") -> None:
         if self.audio is not None and self.settings.sound_enabled:
             try:
-                self.audio.voice(self.config, kind)
+                self.audio.voice(self.config, kind, text=text)
             except Exception:
                 log.debug("voice playback failed", exc_info=True)
 
@@ -1569,23 +1674,7 @@ class PetWindow(QWidget):
                 log.debug("sfx playback failed", exc_info=True)
 
     def _spawn_hearts(self, count: int) -> None:
-        hx, hy, hw, hh = self.config.head_rect
-        cx = self._side + (hx + hw / 2) * self._pet_w
-        cy = self._top_space + (hy + hh * 0.28) * self._pet_h
-        for _ in range(count):
-            self._add_particle(
-                Particle(
-                    kind="heart",
-                    x=cx + self._rng.uniform(-self._pet_w * 0.22, self._pet_w * 0.22),
-                    y=cy + self._rng.uniform(-10, 12),
-                    vx=self._rng.uniform(-24, 24),
-                    vy=self._rng.uniform(-72, -38),
-                    life=self._rng.uniform(0.8, 1.3),
-                    max_life=1.3,
-                    size=self._rng.uniform(10, 17),
-                    colour=QColor(self._rng.choice(("#F27793", "#F49BAA", "#E75C78", "#FFB1BB"))),
-                )
-            )
+        window_effects.spawn_hearts(self, count)
 
     def set_music_state(self, active: bool, energy: float, beat: float) -> None:
         """Update real-time system music rhythm state pushed from ``SystemMusicMonitor``."""
@@ -1594,240 +1683,92 @@ class PetWindow(QWidget):
         self._music_energy = max(0.0, min(1.0, float(energy)))
         self._music_beat = max(0.0, min(1.0, float(beat)))
 
-    def _track_head_mouse_shake(self, now: float, look_x: float, look_y: float) -> None:
-        """Detect rapid cursor back-and-forth shaking near the pet's head -> dizzy easter egg."""
+    def set_typing_state(self, active: bool, cadence: float, pulse: float) -> None:
+        """Update anonymous typing cadence state for real-time Bongo-style accompaniment."""
 
-        if (
-            self._mode not in {Activity.IDLE.value, Activity.SIT.value}
-            or now < self._dizzy_cooldown
-            or abs(look_y) > 0.65
-        ):
-            self._shake_flips = 0
+        self._typing_active = bool(active)
+        self._typing_cadence = max(0.0, min(1.0, float(cadence)))
+        self._typing_pulse = max(0.0, min(1.0, float(pulse)))
+
+    def enter_edge_peek(self, side: int, duration: float = 14.0) -> None:
+        """Snap gently to the left (-1) or right (+1) screen border in curious peek pose."""
+
+        s = -1 if side < 0 else 1
+        avail = self._current_screen_rect()
+        self._edge_peek_side = s
+        self._edge_peek_until = time.monotonic() + max(3.0, float(duration))
+        self._facing = 1 if s < 0 else -1
+        self._vx = 0.0
+        self._vy = 0.0
+        self._perch_hwnd = 0
+        tuck = int(self._pet_w * 0.28)
+        if s < 0:
+            self._x = float(avail.left() - self._side - tuck)
+        else:
+            self._x = float(avail.right() - self._side - self._pet_w + tuck)
+        self._y = max(float(avail.top() + 24), min(float(avail.bottom() - self._top_space - self._pet_h), self._y))
+        self._set_mode(Activity.IDLE.value)
+        self.move(round(self._x), round(self._y))
+        self.update()
+
+    def clear_edge_peek(self, *, hop_in: bool = False) -> None:
+        if not self._edge_peek_side:
             return
-        dx = look_x - self._shake_last_x
-        self._shake_last_x = look_x
-        if abs(dx) < 0.14:
-            if now - self._shake_window_start > 1.25:
-                self._shake_flips = 0
-            return
-        direction = 1 if dx > 0 else -1
-        if self._shake_flips == 0:
-            self._shake_window_start = now
-            self._shake_last_dir = direction
-            self._shake_flips = 1
-        elif direction != self._shake_last_dir:
-            self._shake_last_dir = direction
-            if now - self._shake_window_start <= 1.25:
-                self._shake_flips += 1
-                if self._shake_flips >= 6:
-                    self._shake_flips = 0
-                    self.trigger_dizzy()
+        side = self._edge_peek_side
+        self._edge_peek_side = 0
+        self._edge_peek_until = 0.0
+        if hop_in:
+            avail = self._current_screen_rect()
+            if side < 0:
+                self._x = float(avail.left() - self._side + 22)
             else:
-                self._shake_window_start = now
-                self._shake_flips = 1
+                self._x = float(avail.right() - self._side - self._pet_w - 22)
+            self._vy = -180.0
+            self._set_mode(Activity.FALL.value)
+            self.move(round(self._x), round(self._y))
+            self.update()
+
+    def set_render_quality(self, mode: str, pet_count: int = 1) -> None:
+        """Apply adaptive WebGL supersampling and frame rate tier to the 3D stage."""
+
+        if self._web3d is not None:
+            self._web3d.set_render_quality(mode, pet_count)
+
+    def _track_head_mouse_shake(self, now: float, look_x: float, look_y: float) -> None:
+        window_effects.track_head_mouse_shake(self, now, look_x, look_y)
 
     def trigger_dizzy(self) -> None:
-        """Playful dizzy reaction when user shakes the cursor rapidly across the pet's face."""
-
-        now = time.monotonic()
-        self._dizzy_cooldown = now + 12.0
-        self._trigger_zone_feedback("dizzy", 1)
-        self.model.pulse(Expression.HIT.value, 1.9)
-        self._spawn_music_note(symbol="💫", count=3)
-        self.say(self.config.pick_line("dizzy", fallback="poke"), priority=1, duration=3.0, voice_kind="poke")
-        self._play_sfx("pop")
+        window_effects.trigger_dizzy(self)
 
     def apply_chat_reply(self, reply: Any) -> None:
-        """Express an AI chat reply via bubble, expression, optional action, and TTS."""
-
-        mood = str(getattr(reply, "mood", "happy") or "happy").lower()
-        expr_map = {
-            "happy": Expression.HAPPY.value,
-            "angry": Expression.ANGRY.value,
-            "sad": Expression.SAD.value,
-            "surprised": Expression.HIT.value,
-            "smug": Expression.SMUG.value,
-        }
-        if mood in expr_map:
-            self.model.pulse(expr_map[mood], 3.0)
-        action = str(getattr(reply, "action", "") or "").strip().lower()
-        if action in {"wave", "dance", "stretch", "jump", "shy", "bow"} and self._mode in {
-            Activity.IDLE.value,
-            Activity.SIT.value,
-            Activity.WALK.value,
-        }:
-            self.perform_action(action, 2.4)
-        self._spawn_hearts(2) if mood == "happy" else self._spawn_sparkles(2)
-        voice_kind = "angry" if mood == "angry" else "happy"
-        bubble_line = getattr(reply, "bubble_text", "") or str(getattr(reply, "text", ""))
-        self.say(bubble_line, priority=2, duration=5.0, voice_kind=voice_kind)
+        window_effects.apply_chat_reply(self, reply)
 
     def celebrate_level_up(self, new_level: int, title: str, badge: str) -> None:
-        """Festive celebration when companion affection levels up."""
-
-        self.model.pulse(Expression.HAPPY.value, 4.2)
-        self._spawn_confetti(36)
-        self._spawn_hearts(5)
-        self._play_sfx("sparkle")
-        if self._mode in {Activity.IDLE.value, Activity.SIT.value, Activity.WALK.value}:
-            self.perform_action("jump", 2.2)
-        line = self.config.pick_line("level_up", fallback="pat")
-        self.say(
-            f"{badge} 亲密度升至 Lv.{new_level}「{title}」！{line}",
-            priority=2,
-            duration=5.5,
-            voice_kind="happy",
-        )
+        window_effects.celebrate_level_up(self, new_level, title, badge)
 
     def trigger_health_reminder(self) -> bool:
-        """Gentle stretch + water break reminder when idle/available."""
-
-        if self._mode not in {Activity.IDLE.value, Activity.SIT.value, Activity.WALK.value}:
-            return False
-        self.perform_action("stretch", 2.8)
-        self._spawn_sparkles(4)
-        self._play_sfx("sparkle")
-        self.say(
-            self.config.pick_line("health_break", fallback="work"),
-            priority=1,
-            duration=5.5,
-            voice_kind="happy",
-        )
-        return True
+        return window_effects.trigger_health_reminder(self)
 
     def _spawn_music_note(self, *, symbol: str = "", count: int = 1) -> None:
-        hx, hy, hw, _hh = self.config.head_rect
-        cx = self._side + (hx + hw * 0.5) * self._pet_w
-        cy = self._top_space + max(0.0, hy) * self._pet_h
-        palette = ("#FF6B8B", "#7B68EE", "#38BDF8", "#F59E0B", "#34D399")
-        for _ in range(max(1, count)):
-            text = symbol or self._rng.choice(("🎵", "🎶"))
-            self._add_particle(
-                Particle(
-                    kind="note",
-                    x=cx + self._rng.uniform(-self._pet_w * 0.36, self._pet_w * 0.36),
-                    y=cy + self._rng.uniform(-12.0, 10.0),
-                    vx=self._rng.uniform(-18.0, 18.0),
-                    vy=self._rng.uniform(-44.0, -24.0),
-                    life=self._rng.uniform(1.1, 1.7),
-                    max_life=1.7,
-                    size=self._rng.uniform(13.0, 17.0),
-                    colour=QColor(self._rng.choice(palette)),
-                    text=text,
-                    phase=self._rng.uniform(0.0, math.tau),
-                )
-            )
+        window_effects.spawn_music_note(self, symbol=symbol, count=count)
 
     def _spawn_confetti(self, count: int = 28) -> None:
-        """Burst festive fluttering confetti ribbons above the character."""
-
-        hx, hy, hw, _hh = self.config.head_rect
-        cx = self._side + (hx + hw * 0.5) * self._pet_w
-        cy = self._top_space + max(0.0, hy) * self._pet_h
-        palette = ("#FF6B8B", "#FFD166", "#56CFE1", "#80ED99", "#B388FF", "#FF9F1C")
-        for _ in range(max(1, count)):
-            self._add_particle(
-                Particle(
-                    kind="confetti",
-                    x=cx + self._rng.uniform(-self._pet_w * 0.45, self._pet_w * 0.45),
-                    y=cy + self._rng.uniform(-24.0, 12.0),
-                    vx=self._rng.uniform(-110.0, 110.0),
-                    vy=self._rng.uniform(-185.0, -75.0),
-                    life=self._rng.uniform(1.4, 2.3),
-                    max_life=2.3,
-                    size=self._rng.uniform(7.5, 11.5),
-                    colour=QColor(self._rng.choice(palette)),
-                    gravity=220.0,
-                    phase=self._rng.uniform(0.0, math.tau),
-                )
-            )
+        window_effects.spawn_confetti(self, count)
 
     def _spawn_sparkles(self, count: int) -> None:
-        hx, hy, hw, hh = self.config.head_rect
-        cx = self._side + (hx + hw / 2) * self._pet_w
-        cy = self._top_space + (hy + hh * 0.35) * self._pet_h
-        for _ in range(count):
-            self._add_particle(
-                Particle(
-                    kind="sparkle",
-                    x=cx + self._rng.uniform(-self._pet_w * 0.34, self._pet_w * 0.34),
-                    y=cy + self._rng.uniform(-self._pet_h * 0.18, self._pet_h * 0.18),
-                    vx=self._rng.uniform(-15, 15),
-                    vy=self._rng.uniform(-35, -12),
-                    life=self._rng.uniform(0.55, 0.95),
-                    max_life=0.95,
-                    size=self._rng.uniform(5, 10),
-                    colour=QColor(self._rng.choice(("#FFD166", "#FFEBB0", "#FFF7DE"))),
-                )
-            )
+        window_effects.spawn_sparkles(self, count)
 
     def _spawn_crumbs(self, count: int, dirty: bool = False) -> None:
-        mx = self._side + self.config.mouth[0] * self._pet_w
-        my = self._top_space + self.config.mouth[1] * self._pet_h
-        colors = ("#D39A55", "#A56A3A", "#E4B57D") if not dirty else ("#6F8B4D", "#9EAD65", "#4B5D35")
-        for _ in range(count):
-            self._add_particle(
-                Particle(
-                    kind="crumb",
-                    x=mx + self._rng.uniform(-10, 10),
-                    y=my + self._rng.uniform(-4, 8),
-                    vx=self._rng.uniform(-60, 60),
-                    vy=self._rng.uniform(-90, -20),
-                    life=self._rng.uniform(0.35, 0.7),
-                    max_life=0.7,
-                    size=self._rng.uniform(2.5, 5.0),
-                    colour=QColor(self._rng.choice(colors)),
-                    gravity=420.0,
-                )
-            )
+        window_effects.spawn_crumbs(self, count, dirty=dirty)
 
     def _spawn_dust(self) -> None:
-        cx = self._side + self._pet_w / 2
-        cy = self._top_space + self._pet_h - 5
-        for _ in range(7):
-            self._add_particle(
-                Particle(
-                    kind="dust",
-                    x=cx + self._rng.uniform(-self._pet_w * 0.3, self._pet_w * 0.3),
-                    y=cy + self._rng.uniform(-3, 3),
-                    vx=self._rng.uniform(-42, 42),
-                    vy=self._rng.uniform(-36, -8),
-                    life=self._rng.uniform(0.3, 0.55),
-                    max_life=0.55,
-                    size=self._rng.uniform(5, 12),
-                    colour=QColor(121, 103, 92, 95),
-                )
-            )
+        window_effects.spawn_dust(self)
 
     def _spawn_zzz(self, count: int = 1) -> None:
-        """Float sleeping 💤 puffs just above the head."""
-
-        hx, hy, hw, _hh = self.config.head_rect
-        cx = self._side + (hx + hw * 0.88) * self._pet_w
-        cy = self._top_space + (hy - 0.015) * self._pet_h
-        base_size = max(14.0, self._pet_w * 0.10)
-        for i in range(count):
-            size = base_size * self._rng.uniform(0.86, 1.12)
-            self._add_particle(
-                Particle(
-                    kind="zzz",
-                    x=cx + i * size * 0.5,
-                    y=cy - i * size * 0.35,
-                    vx=self._rng.uniform(4, 11),
-                    vy=self._rng.uniform(-18, -11),
-                    life=self._rng.uniform(1.7, 2.5),
-                    max_life=2.5,
-                    size=size,
-                    colour=QColor(126, 150, 205),
-                    text="💤",
-                    phase=self._rng.uniform(0.0, math.tau),
-                )
-            )
+        window_effects.spawn_zzz(self, count)
 
     def _add_particle(self, particle: Particle) -> None:
-        self._particles.append(particle)
-        if len(self._particles) > MAX_PARTICLES:
-            del self._particles[: len(self._particles) - MAX_PARTICLES]
+        window_effects.add_particle(self, particle)
 
     def _start_sweat(self) -> None:
         self._sweat_visible = True
@@ -2586,7 +2527,7 @@ class PetWindow(QWidget):
         self._start_sweat()
         self._set_cursor_shape(Qt.CursorShape.ClosedHandCursor)
         if self._rng.random() < 0.62:
-            self.say(self.config.pick_line("drag"), priority=1, voice_kind="poke")
+            self.say(self.config.pick_line("drag"), priority=1, voice_kind="drag")
         self._play_sfx("whoosh")
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -2599,7 +2540,11 @@ class PetWindow(QWidget):
         if was_dragging:
             self._release_with_physics()
         elif self._pressed:
-            if not woke and self._valid_press_point(local):
+            if self._edge_peek_side:
+                self.clear_edge_peek(hop_in=True)
+                self.say("呀，被你发现我在偷看啦！", priority=1, duration=3.0)
+                self._spawn_sparkles(3)
+            elif not woke and self._valid_press_point(local):
                 zone, side = self._classify_hit_zone(local)
                 if zone == "head_top":
                     self.pat_head_top(side)
@@ -2639,7 +2584,20 @@ class PetWindow(QWidget):
         self._vx = vx * 0.7
         self._vy = min(700.0, max(-200.0, vy * 0.6))
         self._perch_hwnd = 0
+        self._edge_peek_side = 0
         if abs(vx) < 420 and abs(vy) < 420:
+            if getattr(self.manager.settings, "edge_peek_enabled", True):
+                avail = self._current_screen_rect()
+                body_left = self._x + self._side
+                body_right = body_left + self._pet_w
+                if body_left <= avail.left() + 14:
+                    self.enter_edge_peek(-1, duration=18.0)
+                    self.say("偷偷扒在屏边看你干活～", priority=1, duration=3.0)
+                    return
+                if body_right >= avail.right() - 14:
+                    self.enter_edge_peek(1, duration=18.0)
+                    self.say("偷偷扒在屏边看你干活～", priority=1, duration=3.0)
+                    return
             feet_x = self._x + self._side + self._pet_w / 2.0
             feet_y = self._y + self._top_space + self._pet_h
             hit = self._find_window_perch(feet_x, feet_y, feet_y, tolerance=34.0)
@@ -2764,6 +2722,14 @@ class PetWindow(QWidget):
                 event.ignore()
             return
         self.activate()
+        if path.suffix.lower() == ".deskling":
+            ok, msg, imported = self.manager.import_share_pack(path)
+            self.say(msg, priority=2, duration=4.5, voice_kind="happy" if ok else "poke")
+            if ok and imported is not None:
+                self._spawn_confetti(20)
+                self._play_sfx("sparkle")
+            event.acceptProposedAction()
+            return
         self.feed_external(path)
         event.acceptProposedAction()
 

@@ -876,9 +876,95 @@ export const ACTION_LIBRARY = {
 
   dance: {
     expression: 'happy',
-    evaluate(pose, pt, dur) {
+    evaluate(pose, pt, dur, variant = 0) {
       const p = clamp(pt / Math.max(0.1, dur), 0, 1);
       const env = smoothstep(0.0, 0.12, p) * (1 - smoothstep(0.84, 1.0, p));
+      const style = ((Number(variant) || 0) % 3 + 3) % 3;
+
+      if (style === 1) {
+        // Style 1: upbeat two-hand pop bounce with lively side step
+        const beat = pt * 9.0;
+        const bs = Math.sin(beat);
+        const bc = Math.cos(beat);
+        const half = Math.sin(beat * 0.5);
+        blendPose(
+          pose,
+          {
+            facingYaw: half * 0.28,
+            hipX: half * 0.052,
+            hipY: Math.abs(bs) * 0.068 - 0.024,
+            spineRoll: -half * 0.12,
+            spineYaw: half * 0.18,
+            spineFwd: 0.06 + Math.max(0, bc) * 0.04,
+            headRoll: -half * 0.14,
+            headPitch: Math.abs(bs) * 0.08 - 0.03,
+            lShoulderUp: 0.12,
+            rShoulderUp: 0.12,
+            lArmDown: -0.18 + Math.max(0, bs) * 0.34,
+            rArmDown: -0.18 + Math.max(0, -bs) * 0.34,
+            lArmFwd: 0.34,
+            rArmFwd: 0.34,
+            lArmHoriz: 0.16,
+            rArmHoriz: 0.16,
+            lElbowIn: 1.15 + Math.max(0, -bc) * 0.24,
+            rElbowIn: 1.15 + Math.max(0, bc) * 0.24,
+            lElbowUp: 0.05,
+            rElbowUp: 0.05,
+            lWristZ: -0.12 + bs * 0.22,
+            rWristZ: -0.12 - bs * 0.22,
+            lThighFwd: Math.max(0, half) * 0.32,
+            rThighFwd: Math.max(0, -half) * 0.32,
+            lKneeBack: 0.14 + Math.max(0, half) * 0.52,
+            rKneeBack: 0.14 + Math.max(0, -half) * 0.52,
+            lFootDown: Math.max(0, half) * 0.28,
+            rFootDown: Math.max(0, -half) * 0.28,
+          },
+          env
+        );
+        return;
+      }
+
+      if (style === 2) {
+        // Style 2: graceful waltz twirl & sweeping arms
+        const spin = smoothstep(0.08, 0.88, p) * Math.PI * 2.0;
+        const sway = Math.sin(pt * 5.2);
+        const rise = Math.sin(pt * 5.2 + 0.6);
+        blendPose(
+          pose,
+          {
+            facingYaw: spin,
+            hipX: sway * 0.03,
+            hipY: rise * 0.034,
+            spineRoll: sway * 0.09,
+            spineYaw: Math.cos(pt * 5.2) * 0.14,
+            spineFwd: -0.02 + Math.max(0, rise) * 0.04,
+            headRoll: -sway * 0.11,
+            headPitch: -0.04,
+            lShoulderUp: 0.10,
+            rShoulderUp: 0.10,
+            lArmDown: 0.12 - rise * 0.32,
+            rArmDown: 0.12 + rise * 0.32,
+            lArmFwd: 0.26,
+            rArmFwd: 0.26,
+            lArmHoriz: 0.24,
+            rArmHoriz: 0.24,
+            lElbowIn: 0.78 + Math.max(0, sway) * 0.28,
+            rElbowIn: 0.78 + Math.max(0, -sway) * 0.28,
+            lElbowUp: 0.04,
+            rElbowUp: 0.04,
+            lWristZ: -0.14 * sway,
+            rWristZ: 0.14 * sway,
+            lThighFwd: Math.max(0, sway) * 0.22,
+            rThighFwd: Math.max(0, -sway) * 0.22,
+            lKneeBack: 0.12 + Math.max(0, sway) * 0.32,
+            rKneeBack: 0.12 + Math.max(0, -sway) * 0.32,
+          },
+          env
+        );
+        return;
+      }
+
+      // Style 0: classic cheerful groove sway
       const beat = pt * 7.8;
       const bs = Math.sin(beat);
       const bc = Math.cos(beat);
@@ -982,6 +1068,267 @@ export const ACTION_LIBRARY = {
     evaluate(pose, pt, dur) {
       const p = clamp(pt / Math.max(0.1, dur), 0, 1);
       blendPose(pose, sampleTrack(BOW_TRACK, p, pose, _sampleOut), 1.0);
+    },
+  },
+
+  // --- Dress-Up / Equip Animations (procedural fallback for GLB/2.5D/Live2D & non-VRMA) ---
+
+  equip_headwear: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const lift = smoothstep(0.02, 0.28, p) * (1 - smoothstep(0.50, 0.66, p));
+      const settle = smoothstep(0.28, 0.44, p) * (1 - smoothstep(0.46, 0.56, p));
+      const showOff = smoothstep(0.50, 0.66, p) * (1 - smoothstep(0.80, 0.98, p));
+      blendPose(
+        pose,
+        {
+          hipX: 0.024 * showOff,
+          hipY: Math.sin(smoothstep(0.50, 0.80, p) * Math.PI) * 0.024,
+          spineRoll: -0.05 * showOff,
+          headPitch: 0.14 * settle - 0.07 * showOff,
+          headRoll: 0.16 * showOff,
+          headYaw: -0.09 * showOff,
+          lShoulderUp: 0.18 * lift + 0.06 * showOff,
+          rShoulderUp: 0.18 * lift + 0.06 * showOff,
+          lArmDown: lerp(1.24, -0.42, lift),
+          rArmDown: lerp(1.24, -0.42, lift),
+          lArmFwd: 0.22 * lift + 0.14 * showOff,
+          rArmFwd: 0.22 * lift + 0.14 * showOff,
+          lArmHoriz: 0.26 * lift,
+          rArmHoriz: 0.26 * lift,
+          lElbowIn: lerp(0.32, 1.48, lift) + 0.28 * showOff,
+          rElbowIn: lerp(0.32, 1.48, lift) + 0.28 * showOff,
+        },
+        Math.max(lift, showOff)
+      );
+    },
+  },
+
+  equip_eyewear: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const raiseR = smoothstep(0.02, 0.30, p) * (1 - smoothstep(0.68, 0.96, p));
+      const cool = smoothstep(0.16, 0.40, p) * (1 - smoothstep(0.76, 0.98, p));
+      blendPose(
+        pose,
+        {
+          facingYaw: 0.18 * cool,
+          spineRoll: -0.05 * cool,
+          headPitch: -0.08 * cool,
+          headYaw: -0.14 * cool,
+          headRoll: 0.08 * cool,
+          rShoulderUp: 0.14 * raiseR,
+          rArmDown: lerp(1.24, -0.12, raiseR),
+          rArmFwd: 0.38 * raiseR,
+          rArmHoriz: 0.22 * raiseR,
+          rElbowIn: lerp(0.32, 1.62, raiseR),
+          lArmDown: 1.15,
+          lElbowIn: 0.72 * cool,
+        },
+        Math.max(raiseR, cool)
+      );
+    },
+  },
+
+  equip_aura: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const rise = smoothstep(0.04, 0.34, p) * (1 - smoothstep(0.72, 0.98, p));
+      const bloom = smoothstep(0.30, 0.56, p) * (1 - smoothstep(0.72, 0.96, p));
+      blendPose(
+        pose,
+        {
+          rootY: 0.045 * bloom,
+          spineFwd: -0.09 * bloom,
+          headPitch: -0.16 * bloom,
+          headRoll: Math.sin(pt * 3.0) * 0.08 * bloom,
+          lShoulderUp: 0.20 * rise,
+          rShoulderUp: 0.20 * rise,
+          lArmDown: lerp(1.24, -0.46, rise),
+          rArmDown: lerp(1.24, -0.46, rise),
+          lArmFwd: 0.22 * rise,
+          rArmFwd: 0.22 * rise,
+          lElbowIn: 0.48 * rise,
+          rElbowIn: 0.48 * rise,
+        },
+        rise
+      );
+    },
+  },
+
+  // --- Lv.2 ~ Lv.5 Affection Unlocked Hidden Actions ---
+
+  heart_pose: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const env = smoothstep(0.0, 0.18, p) * (1 - smoothstep(0.80, 1.0, p));
+      const pulse = Math.sin(pt * 5.2);
+      blendPose(
+        pose,
+        {
+          hipY: 0.014 + Math.abs(pulse) * 0.018,
+          spineFwd: -0.05,
+          spineRoll: pulse * 0.06,
+          headRoll: -0.14 + pulse * 0.05,
+          headPitch: -0.04,
+          lShoulderUp: 0.16,
+          rShoulderUp: 0.16,
+          lArmDown: -0.58,
+          rArmDown: -0.58,
+          lArmFwd: 0.24,
+          rArmFwd: 0.24,
+          lArmHoriz: 0.32,
+          rArmHoriz: 0.32,
+          lElbowIn: 1.56,
+          rElbowIn: 1.56,
+          lWristZ: -0.24,
+          rWristZ: 0.24,
+        },
+        env
+      );
+    },
+  },
+
+  spin_twirl: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const env = smoothstep(0.0, 0.14, p) * (1 - smoothstep(0.84, 1.0, p));
+      const spinAngle = EASE.inOutCubic(clamp((p - 0.08) / 0.78, 0, 1)) * Math.PI * 2.0;
+      const hop = Math.sin(clamp((p - 0.10) / 0.75, 0, 1) * Math.PI);
+      blendPose(
+        pose,
+        {
+          facingYaw: spinAngle,
+          rootY: hop * 0.09,
+          hipY: hop * 0.025,
+          spineFwd: -0.05,
+          headRoll: Math.sin(pt * 4.5) * 0.10,
+          lShoulderUp: 0.12,
+          rShoulderUp: 0.12,
+          lArmDown: 0.28,
+          rArmDown: 0.28,
+          lArmFwd: 0.12,
+          rArmFwd: 0.12,
+          lElbowIn: 0.42,
+          rElbowIn: 0.42,
+          lThighFwd: -0.12 * hop,
+          rThighFwd: 0.18 * hop,
+          lKneeBack: 0.24 * hop,
+          rKneeBack: 0.32 * hop,
+        },
+        env
+      );
+    },
+  },
+
+  cheer_victory: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const env = smoothstep(0.0, 0.14, p) * (1 - smoothstep(0.84, 1.0, p));
+      const bounce = Math.abs(Math.sin(pt * 7.2));
+      const pump = Math.sin(pt * 7.2);
+      blendPose(
+        pose,
+        {
+          rootY: bounce * 0.11,
+          hipY: bounce * 0.02,
+          spineFwd: -0.08,
+          spineRoll: pump * 0.06,
+          headPitch: -0.10,
+          headRoll: -pump * 0.08,
+          lShoulderUp: 0.22,
+          rShoulderUp: 0.22,
+          lArmDown: -0.68 + pump * 0.14,
+          rArmDown: -0.68 - pump * 0.14,
+          lArmFwd: 0.18,
+          rArmFwd: 0.18,
+          lElbowIn: 0.52 + Math.max(0, pump) * 0.34,
+          rElbowIn: 0.52 + Math.max(0, -pump) * 0.34,
+          lKneeBack: (1 - bounce) * 0.22,
+          rKneeBack: (1 - bounce) * 0.22,
+        },
+        env
+      );
+    },
+  },
+
+  starlight_encore: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const env = smoothstep(0.0, 0.16, p) * (1 - smoothstep(0.82, 1.0, p));
+      const hover = 0.08 + Math.sin(pt * 3.0) * 0.035;
+      const sway = Math.sin(pt * 3.4);
+      const halfTurn = Math.sin(p * Math.PI) * 0.42;
+      blendPose(
+        pose,
+        {
+          facingYaw: sway * 0.36 + halfTurn * 0.25,
+          rootY: hover,
+          hipY: 0.02,
+          spineFwd: -0.09,
+          spineRoll: -sway * 0.10,
+          spineYaw: sway * 0.18,
+          headPitch: -0.08,
+          headRoll: sway * 0.12,
+          lShoulderUp: 0.16,
+          rShoulderUp: 0.18,
+          lArmDown: 0.14 + sway * 0.32,
+          rArmDown: -0.54 - sway * 0.18,
+          lArmFwd: 0.22,
+          rArmFwd: 0.26,
+          lElbowIn: 0.65,
+          rElbowIn: 0.72 + Math.cos(pt * 4.2) * 0.18,
+          lThighFwd: 0.14,
+          rThighFwd: -0.08,
+          lKneeBack: 0.28,
+          rKneeBack: 0.18,
+        },
+        env
+      );
+    },
+  },
+
+  change_outfit: {
+    expression: 'happy',
+    evaluate(pose, pt, dur) {
+      const p = clamp(pt / Math.max(0.1, dur), 0, 1);
+      const env = smoothstep(0.0, 0.12, p) * (1 - smoothstep(0.86, 1.0, p));
+      // Magical-girl 360° transformation spin -> triumphant ta-da reveal!
+      const spinPhase = clamp((p - 0.12) / 0.56, 0, 1);
+      const spinYaw = EASE.inOutCubic(spinPhase) * Math.PI * 2.0;
+      const crouch = p < 0.14 ? -0.08 * Math.sin((p / 0.14) * Math.PI) : 0;
+      const leap = Math.sin(spinPhase * Math.PI) * 0.09;
+      const reveal = smoothstep(0.62, 0.80, p);
+      blendPose(
+        pose,
+        {
+          facingYaw: spinYaw,
+          rootY: leap,
+          hipY: crouch,
+          spineFwd: -0.06 * reveal,
+          spineRoll: 0.08 * reveal,
+          headPitch: -0.06 * reveal,
+          headRoll: -0.10 * reveal,
+          lShoulderUp: 0.16,
+          rShoulderUp: 0.18,
+          lArmDown: lerp(0.18, 0.92, reveal),
+          rArmDown: lerp(0.18, -0.32, reveal),
+          lArmFwd: 0.20,
+          rArmFwd: 0.26,
+          lElbowIn: lerp(0.32, 0.88, reveal),
+          rElbowIn: lerp(0.32, 0.64, reveal),
+          lKneeBack: crouch < 0 ? 0.36 : 0.14 * Math.sin(spinPhase * Math.PI),
+          rKneeBack: crouch < 0 ? 0.36 : 0.22 * Math.sin(spinPhase * Math.PI),
+        },
+        env
+      );
     },
   },
 };
@@ -1149,11 +1496,64 @@ export function evaluateFramePose(ctx) {
     }
   }
 
+  // Additive typing-companion tap rhythm (when user is coding/typing at the keyboard)
+  const typeCad = clamp(ctx.typingCadence || 0, 0, 1);
+  const typePulse = clamp(ctx.typingPulse || 0, 0, 1);
+  if (
+    ctx.typingActive &&
+    (typeCad > 0.04 || typePulse > 0.04) &&
+    (ctx.mode === 'idle' || ctx.mode === 'sit' || ctx.mode === 'study') &&
+    !ctx.performName &&
+    !ctx.edgePeek
+  ) {
+    const k = Math.min(1.0, Math.max(typeCad * 1.15, typePulse * 0.85));
+    const tapOsc = Math.sin(ctx.t * (10.0 + typeCad * 7.5));
+    const tapL = Math.max(0, tapOsc);
+    const tapR = Math.max(0, -tapOsc);
+    pose.spineFwd += (0.08 + typePulse * 0.03) * k;
+    pose.headPitch += (0.09 + typePulse * 0.05) * k;
+    pose.headRoll += Math.sin(ctx.t * 3.4) * 0.055 * k;
+    pose.lArmDown = lerp(pose.lArmDown, 0.96 - tapL * 0.14, k * 0.78);
+    pose.rArmDown = lerp(pose.rArmDown, 0.96 - tapR * 0.14, k * 0.78);
+    pose.lArmFwd = lerp(pose.lArmFwd, 0.42 + tapL * 0.08, k * 0.82);
+    pose.rArmFwd = lerp(pose.rArmFwd, 0.42 + tapR * 0.08, k * 0.82);
+    pose.lElbowIn = lerp(pose.lElbowIn, 1.08 + tapL * 0.16, k * 0.80);
+    pose.rElbowIn = lerp(pose.rElbowIn, 1.08 + tapR * 0.16, k * 0.80);
+    pose.lWristZ += -tapL * 0.22 * k;
+    pose.rWristZ += tapR * 0.22 * k;
+  }
+
+  // Screen-edge peek posture: leaning curiously out from the left (-1) or right (+1) screen border
+  const peekSide = Number(ctx.edgePeek) || 0;
+  if (peekSide !== 0 && ctx.mode !== 'drag' && ctx.mode !== 'fall' && !ctx.performName) {
+    const s = peekSide > 0 ? 1 : -1;
+    const sway = Math.sin(ctx.t * 2.1) * 0.04;
+    blendPose(
+      pose,
+      {
+        facingYaw: -s * 0.44,
+        spineRoll: -s * 0.22 + sway,
+        spineYaw: -s * 0.18,
+        spineFwd: 0.07,
+        headRoll: -s * 0.18 - sway * 0.6,
+        headYaw: -s * 0.22,
+        headPitch: -0.04,
+        lArmDown: s < 0 ? 0.56 : 1.18,
+        rArmDown: s > 0 ? 0.56 : 1.18,
+        lArmFwd: s < 0 ? 0.42 : 0.12,
+        rArmFwd: s > 0 ? 0.42 : 0.12,
+        lElbowIn: s < 0 ? 0.95 : 0.34,
+        rElbowIn: s > 0 ? 0.95 : 0.34,
+      },
+      0.86
+    );
+  }
+
   // Performance action layer (overrides/blends cleanly over idle)
   let performExpr = '';
   const action = ctx.performName ? ACTION_LIBRARY[ctx.performName] : null;
   if (action && ctx.performDuration > 0) {
-    action.evaluate(pose, ctx.performTime, ctx.performDuration);
+    action.evaluate(pose, ctx.performTime, ctx.performDuration, ctx.performVariant || 0);
     performExpr = action.expression || '';
   }
 

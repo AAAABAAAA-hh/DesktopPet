@@ -10,7 +10,7 @@ import ctypes
 import logging
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .window import PetWindow
@@ -24,8 +24,26 @@ if IS_WINDOWS:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
+    _sh_query_notification_state = getattr(_shell32, "SHQueryUserNotificationState", None)
+    if _sh_query_notification_state is not None:
+        _sh_query_notification_state.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        _sh_query_notification_state.restype = ctypes.c_long
+
+    # QUERY_USER_NOTIFICATION_STATE values indicating fullscreen / busy presentation
+    _QUNS_BUSY = 2
+    _QUNS_RUNNING_D3D_FULL_SCREEN = 3
+    _QUNS_PRESENTATION_MODE = 4
+
+    GWL_STYLE = -16
     GWL_EXSTYLE = -20
+    WS_BORDER = 0x00800000
+    WS_DLGFRAME = 0x00400000
+    WS_THICKFRAME = 0x00040000
+    WS_EX_DLGMODALFRAME = 0x00000001
+    WS_EX_WINDOWEDGE = 0x00000100
+    WS_EX_CLIENTEDGE = 0x00000200
     WS_EX_APPWINDOW = 0x00040000
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_TRANSPARENT = 0x00000020
@@ -37,6 +55,8 @@ if IS_WINDOWS:
     SWP_FRAMECHANGED = 0x0020
     HWND_TOPMOST = wintypes.HWND(-1)
 
+    DWMWA_NCRENDERING_POLICY = 2
+    DWMNCRP_DISABLED = 1
     DWMWA_TRANSITIONS_FORCEDISABLED = 3
     DWMWA_WINDOW_CORNER_PREFERENCE = 33
     DWMWA_BORDER_COLOR = 34
@@ -112,6 +132,8 @@ if IS_WINDOWS:
     _user32.GetWindowRect.restype = wintypes.BOOL
     _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
     _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+    _user32.EnumChildWindows.restype = wintypes.BOOL
 
     _get_dpi_for_window = getattr(_user32, "GetDpiForWindow", None)
     if _get_dpi_for_window is not None:
@@ -174,14 +196,44 @@ def style_pet_window(hwnd: int, no_activate: bool = True) -> None:
     place_topmost(hwnd, activate=False)
 
 
+def _strip_win32_borders(handle: Any) -> None:
+    """Clear any Win32 border/edge style bits on a layered pet or WebEngine child HWND."""
+    try:
+        style = _get_long(handle, GWL_STYLE)
+        clean_style = style & ~(WS_BORDER | WS_DLGFRAME | WS_THICKFRAME)
+        changed = False
+        if clean_style != style:
+            _set_long(handle, GWL_STYLE, clean_style)
+            changed = True
+        ex_style = _get_long(handle, GWL_EXSTYLE)
+        clean_ex = ex_style & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE)
+        if clean_ex != ex_style:
+            _set_long(handle, GWL_EXSTYLE, clean_ex)
+            changed = True
+        if changed:
+            _user32.SetWindowPos(
+                handle,
+                wintypes.HWND(0),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
 def strip_window_frame(hwnd: int) -> bool:
     """Remove every piece of OS window decoration around a transparent pet."""
 
     if not IS_WINDOWS or not hwnd:
         return False
     handle = wintypes.HWND(hwnd)
+    _strip_win32_borders(handle)
     applied = False
     attributes = (
+        (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
         (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND),
         (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
         (DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE),
@@ -200,6 +252,15 @@ def strip_window_frame(hwnd: int) -> bool:
             applied = True
         else:
             log.debug("DwmSetWindowAttribute(%s) -> 0x%08X", attribute, result & 0xFFFFFFFF)
+    # Also strip any border flags from embedded Chromium/QtWebEngine child HWNDs.
+    try:
+        def _on_child(child_hwnd: int, _lparam: int) -> bool:
+            _strip_win32_borders(wintypes.HWND(child_hwnd))
+            return True
+
+        _user32.EnumChildWindows(handle, _WNDENUMPROC(_on_child), 0)
+    except Exception:
+        pass
     return applied
 
 
@@ -429,3 +490,68 @@ def visible_window_perches(exclude_hwnds: set[int] | None = None) -> list[tuple[
     except Exception as exc:
         log.debug("visible_window_perches failed: %s", exc)
     return results
+
+
+def is_fullscreen_rect(
+    win_rect: tuple[int, int, int, int] | None,
+    mon_rect: tuple[int, int, int, int] | None,
+    *,
+    tolerance: int = 8,
+) -> bool:
+    """Return True if ``win_rect`` covers ``mon_rect`` (borderless or exclusive fullscreen)."""
+
+    if win_rect is None or mon_rect is None:
+        return False
+    wl, wt, wr, wb = win_rect
+    ml, mt, mr, mb = mon_rect
+    if (wr - wl) < 320 or (wb - wt) < 200 or (mr - ml) < 320 or (mb - mt) < 200:
+        return False
+    tol = max(0, int(tolerance))
+    return (
+        wl <= ml + tol
+        and wt <= mt + tol
+        and wr >= mr - tol
+        and wb >= mb - tol
+    )
+
+
+def is_fullscreen_app_active(exclude_hwnds: set[int] | None = None) -> bool:
+    """Detect whether a fullscreen game, video, or presentation currently occupies the screen."""
+
+    if not IS_WINDOWS:
+        return False
+    exclude = exclude_hwnds or set()
+    try:
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        if hwnd and hwnd in exclude:
+            return False
+
+        # 1. Windows Shell notification state catches D3D exclusive games & presentations.
+        if _sh_query_notification_state is not None:
+            qstate = ctypes.c_int(0)
+            if _sh_query_notification_state(ctypes.byref(qstate)) == 0:
+                if qstate.value in (_QUNS_BUSY, _QUNS_RUNNING_D3D_FULL_SCREEN, _QUNS_PRESENTATION_MODE):
+                    if hwnd:
+                        cls_buf = ctypes.create_unicode_buffer(128)
+                        _user32.GetClassNameW(wintypes.HWND(hwnd), cls_buf, 128)
+                        if cls_buf.value not in _SKIP_CLASSES:
+                            return True
+                    else:
+                        return True
+
+        # 2. Borderless fullscreen video/games covering the full monitor bounds.
+        if not hwnd:
+            return False
+        h = wintypes.HWND(hwnd)
+        if not _user32.IsWindowVisible(h) or _user32.IsIconic(h):
+            return False
+        cls_buf = ctypes.create_unicode_buffer(128)
+        _user32.GetClassNameW(h, cls_buf, 128)
+        if cls_buf.value in _SKIP_CLASSES:
+            return False
+        rect = _dwm_rect(hwnd)
+        mon = monitor_rect(hwnd)
+        return is_fullscreen_rect(rect, mon)
+    except Exception:
+        log.debug("is_fullscreen_app_active check failed", exc_info=True)
+        return False

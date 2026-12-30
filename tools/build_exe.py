@@ -18,16 +18,26 @@ exe folder can stay read-only.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Deskling"
 DISPLAY_NAME = "桌面宠物"
+
+#: Curated official characters included in release builds so developer-local or
+#: user-imported characters under ``characters/`` are never leaked into releases.
+BUNDLED_RELEASE_CHARACTERS: tuple[str, ...] = (
+    "xingmo",
+    "yume_3d",
+    "moli",
+)
 
 #: Heavy Anaconda/scientific/dev packages never needed by Deskling runtime.
 #: Excluding them prevents PyInstaller from pulling 600+ MB of unrelated libs.
@@ -79,26 +89,29 @@ _README_USER_GUIDE = """========================================================
 ============================================================
 
 【快速启动】
-  直接双击本目录中的 Deskling.exe 即可运行（无需安装 Python）。
-  首次启动会自动在 Windows 用户目录创建独立数据目录，不会污染本文件夹。
+  1. 请先将整个压缩包【完整解压】到本地文件夹（不要在压缩软件里直接双击运行！）
+  2. 双击解压目录中的 Deskling.exe 即可运行（无需安装 Python 或任何环境）。
+  3. 首次启动会自动在 Windows 用户目录创建数据目录，不会污染本文件夹。
 
 【核心玩法一览】
   1. 部位互动：轻点摸头顶、戳脸颊、戳肚子、滚轮摸头、头顶快速晃鼠标触发「晕乎乎」
-  2. 拎起与停靠：按住拖起桌宠可自由移动，松手放在任意窗口标题栏顶部会自动垂腿坐下
-  3. 🍅 番茄钟陪学：右键「番茄钟陪学」或托盘「全员番茄钟」（15/25/45分钟），完成自动撒花庆祝
-  4. 🎵 听歌律动：打开音乐播放器放歌，桌宠自动跟着节拍点头摇摆并飘音符
-  5. 🤝 多宠同屏：右键/托盘可同时召唤多位同学，走近会自动互相挥手打招呼
-  6. 💬 聊天与指令：右键「和它聊天…」直接打字聊天，也可直接下指令：
-     - 「开25分钟番茄钟」「10分钟后提醒我喝水」「跳支舞」「把小满叫出来」
-     - 在「偏好设置 → AI 接口」填入免费硅基流动/智谱 Key 或启动本机 Ollama 可解锁完整大模型对话
-  7. 🗣️ 真人语音：内置角色自带真人神经配音，托盘/设置可开启全局真人语音朗读与 6 种音色切换
-  8. 💖 跨版本养成同步：亲密度等级、打卡天数与陪伴时长统一保存在
-     %APPDATA%\\Deskling\\profile.json
-     以后升级新版 exe 解压到任意位置都会自动无缝继承，永不丢档！
+  2. 拎起、停靠与边缘偷看：拖到任意窗口顶部自动垂腿坐下；拖到屏幕左右边缘会「探头偷看」
+  3. ⌨️ 打字陪敲 & 🎵 听歌律动：写作业/写代码自动同步敲键盘陪伴；放歌自动佩戴耳机踩点起舞
+  4. 🍅 番茄钟陪学：右键「番茄钟陪学」或托盘「全员番茄钟」（15/25/45分钟），完成自动撒花庆祝
+  5. 🧊 单图真 3D 建模 & 🎭 Live2D 原生支持：支持导入任意立绘/萌宠照片离线重构真 3D，也支持直接导入
+     Live2D (.model3.json / .zip) 模型，并可在设置中微调头/脊柱/风力物理强度
+  6. 💬 多模态 AI 对话、DeepSeek-R1 思维链与长期记忆：按 Ctrl+Alt+K 快捷聊天（支持 👁️ 看一眼屏幕 + 🎙️ 语音输入
+     + 🧠 跨会话记忆本 + 一键切换 DeepSeek-V3/R1/Ollama），支持自然语言直接控桌宠换装/戴饰品/番茄钟/提醒
+  7. 🗣️ 真人神经语音：内置角色自带真人配音，设置可开启全局朗读与 6 种音色切换
+  8. 🎁 分享与热键：支持导出/拖入 .deskling 安全角色包；Ctrl+Alt+H 老板键一键隐身/唤回
+  9. 👗 免解锁 3D 衣橱、角色专属饰品与多套服装：右键「换装与 3D 饰品」即刻自由切换每角色 4 套 3D 服装、
+     原创 3D 饰品（奶油星光贝雷帽/棉花糖星云环/猫耳耳机/梦境光羽翅膀/招财瓜皮帽/小鱼干围巾等）与全套表演动作
 
-【常见问题】
-  - 如果杀毒软件误报：由于未购买商业数字签名，请放行 Deskling.exe。
-  - 想完全退出：右键桌宠或右下角托盘图标 → 「完全退出程序」。
+【常见问题排查】
+  - 3D 渲染提示：内置硬件 WebGL + SwiftShader 软渲染双引擎，老笔记本/无独显电脑也能正常渲染 3D。
+    如偶发白屏，请确认已完整解压压缩包（路径建议不含特殊符号）并重新双击 Deskling.exe。
+  - 杀毒软件误报：由于个人开源项目未购买商业数字签名，如被拦截请选择放行 Deskling.exe。
+  - 完全退出：右键桌宠或右下角托盘图标 → 「完全退出程序」。
 ============================================================
 """
 
@@ -114,6 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         "--zip",
         action="store_true",
         help="文件夹版构建完成后自动打包为 dist/Deskling-v<version>-win64.zip",
+    )
+    parser.add_argument(
+        "--include-all-characters",
+        action="store_true",
+        help="包含本地 characters/ 下所有角色（默认仅打包官方白名单内置角色，防止泄露本地测试角色）",
     )
     args = parser.parse_args(argv)
 
@@ -134,54 +152,70 @@ def main(argv: list[str] | None = None) -> int:
         icon = ROOT / "assets" / "icon.png"
     separator = os.pathsep
     mode = "--onefile" if args.onefile else "--onedir"
-    args_list = [
-        sys.executable,
-        "-m",
-        "PyInstaller",
-        "--noconfirm",
-        "--clean",
-        mode,
-        "--windowed",
-        "--noupx",
-        "--name",
-        APP_NAME,
-        "--icon",
-        str(icon),
-        "--collect-all",
-        "PyQt6.QtWebEngineWidgets",
-        "--collect-all",
-        "PyQt6.QtWebEngineCore",
-        "--collect-data",
-        "cv2",
-        "--collect-data",
-        "certifi",
-        "--collect-all",
-        "edge_tts",
-        "--collect-all",
-        "miniaudio",
-        "--hidden-import",
-        "win32com.client",
-        "--hidden-import",
-        "pythoncom",
-        *(item for mod in _EXCLUDED_MODULES for item in ("--exclude-module", mod)),
-        "--add-data",
-        f"{ROOT / 'assets'}{separator}assets",
-        "--add-data",
-        f"{ROOT / 'characters'}{separator}characters",
-        "--add-data",
-        f"{ROOT / 'petapp' / 'web3d' / 'index.html'}{separator}petapp/web3d",
-        "--add-data",
-        f"{bundle_js}{separator}petapp/web3d/dist",
-        "--distpath",
-        str(ROOT / "dist"),
-        "--workpath",
-        str(ROOT / "build"),
-        "--specpath",
-        str(ROOT / "build"),
-        str(ROOT / "main.py"),
-    ]
-    print("PyInstaller:", " ".join(args_list))
-    completed = subprocess.run(args_list, cwd=ROOT)
+    staged_tmp: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if args.include_all_characters:
+            characters_source = ROOT / "characters"
+        else:
+            staged_tmp = tempfile.TemporaryDirectory(prefix="deskling_chars_")
+            characters_source = stage_release_characters(
+                ROOT / "characters",
+                Path(staged_tmp.name) / "characters",
+            )
+            included = sorted(p.name for p in characters_source.iterdir() if p.is_dir())
+            print(f"已按白名单筛选内置角色 ({len(included)}): {', '.join(included)}")
+
+        args_list = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            mode,
+            "--windowed",
+            "--noupx",
+            "--name",
+            APP_NAME,
+            "--icon",
+            str(icon),
+            "--collect-all",
+            "PyQt6.QtWebEngineWidgets",
+            "--collect-all",
+            "PyQt6.QtWebEngineCore",
+            "--collect-data",
+            "cv2",
+            "--collect-data",
+            "certifi",
+            "--collect-all",
+            "edge_tts",
+            "--collect-all",
+            "miniaudio",
+            "--hidden-import",
+            "win32com.client",
+            "--hidden-import",
+            "pythoncom",
+            *(item for mod in _EXCLUDED_MODULES for item in ("--exclude-module", mod)),
+            "--add-data",
+            f"{ROOT / 'assets'}{separator}assets",
+            "--add-data",
+            f"{characters_source}{separator}characters",
+            "--add-data",
+            f"{ROOT / 'petapp' / 'web3d' / 'index.html'}{separator}petapp/web3d",
+            "--add-data",
+            f"{bundle_js}{separator}petapp/web3d/dist",
+            "--distpath",
+            str(ROOT / "dist"),
+            "--workpath",
+            str(ROOT / "build"),
+            "--specpath",
+            str(ROOT / "build"),
+            str(ROOT / "main.py"),
+        ]
+        print("PyInstaller:", " ".join(args_list))
+        completed = subprocess.run(args_list, cwd=ROOT)
+    finally:
+        if staged_tmp is not None:
+            staged_tmp.cleanup()
     if completed.returncode != 0:
         print(f"打包失败，返回码 {completed.returncode}")
         return completed.returncode
@@ -210,8 +244,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         if args.zip:
             zip_path = _create_release_zip(result, ROOT / "dist" / f"{APP_NAME}-v{APP_VERSION}-win64.zip")
+            sha_path = _write_sha256_file(zip_path)
             zip_mb = zip_path.stat().st_size / 1024 / 1024
             print(f"绿色压缩包已生成：{zip_path} ({zip_mb:.1f} MB)")
+            print(f"SHA256 校验文件：{sha_path}")
     if args.onefile:
         friendly = exe.with_name(f"{DISPLAY_NAME}.exe")
         try:
@@ -274,6 +310,33 @@ def _prune_conflicting_os_crt(dist_dir: Path) -> int:
     return removed
 
 
+def stage_release_characters(
+    source_root: Path,
+    dest_root: Path,
+    allowlist: tuple[str, ...] = BUNDLED_RELEASE_CHARACTERS,
+) -> Path:
+    """Copy only allowlisted official character directories into ``dest_root``."""
+
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for slug in allowlist:
+        src = source_root / slug
+        if src.is_dir():
+            shutil.copytree(src, dest_root / slug, dirs_exist_ok=True)
+    return dest_root
+
+
+def _write_sha256_file(archive_path: Path) -> Path:
+    """Write ``<archive>.sha256`` alongside a built release zip."""
+
+    h = hashlib.sha256()
+    with archive_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    sha_path = archive_path.with_name(f"{archive_path.name}.sha256")
+    sha_path.write_text(f"{h.hexdigest()}  {archive_path.name}\n", encoding="utf-8")
+    return sha_path
+
+
 def _create_release_zip(dist_dir: Path, zip_path: Path) -> Path:
     """Create a clean, portable zip archive containing the ``Deskling/`` folder."""
 
@@ -300,12 +363,26 @@ def _verify_frozen_3d_bundle(dist_dir: Path) -> list[str]:
         missing.append("petapp/web3d/index.html")
     if not any(dist_dir.rglob("QtWebEngineProcess.exe")):
         missing.append("QtWebEngineProcess.exe")
+    if not any(dist_dir.rglob("Qt6WebEngineCore.dll")):
+        missing.append("Qt6WebEngineCore.dll")
     if not any(dist_dir.rglob("icudtl.dat")):
         missing.append("icudtl.dat")
     if not any(dist_dir.rglob("qtwebengine_resources.pak")):
         missing.append("qtwebengine_resources.pak")
+    if not any(dist_dir.rglob("en-US.pak")):
+        missing.append("qtwebengine_locales/en-US.pak")
     if not any(dist_dir.rglob("model.vrm")):
         missing.append("characters/*/model.vrm")
+    if not any(dist_dir.rglob("idle_loop.vrma")):
+        missing.append("assets/animations/idle_loop.vrma")
+    if not any(dist_dir.rglob("shibainu.glb")):
+        missing.append("assets/templates/shibainu.glb")
+    if not any(dist_dir.rglob("fox.glb")):
+        missing.append("assets/templates/fox.glb")
+    if not any(dist_dir.rglob("husky.glb")):
+        missing.append("assets/templates/husky.glb")
+    if not any(dist_dir.rglob("mobilenetv2-12.onnx")):
+        missing.append("assets/models/mobilenetv2-12.onnx")
     if not any(dist_dir.rglob("haarcascade_frontalface_default.xml")):
         missing.append("cv2/data/haarcascade_frontalface_default.xml")
     return missing

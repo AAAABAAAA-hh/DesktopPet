@@ -225,6 +225,11 @@ def _prepare_upload_png(file_path: Path, max_side: int = 768) -> bytes:
         return file_path.read_bytes()
 
 
+def _is_localhost_url(url: str) -> bool:
+    low = str(url or "").strip().lower()
+    return low.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+
+
 def _gradio_upload(
     space_url: str,
     file_path: Path,
@@ -232,9 +237,10 @@ def _gradio_upload(
     hf_token: str = "",
     timeout: float = 45.0,
 ) -> str:
-    """Upload a local image to a Gradio Space and return its remote temp path."""
+    """Upload a local image to a Gradio Space (or local Gradio 3D server) and return its temp path."""
 
-    upload_url = net.validate_url(f"{space_url.rstrip('/')}/upload")
+    is_local = _is_localhost_url(space_url)
+    upload_url = net.validate_url(f"{space_url.rstrip('/')}/upload", allow_localhost_http=is_local)
     boundary = f"----DesklingGradio{uuid.uuid4().hex}"
     file_bytes = _prepare_upload_png(file_path)
 
@@ -254,7 +260,7 @@ def _gradio_upload(
 
     req = urllib.request.Request(upload_url, data=bytes(body), headers=headers, method="POST")
     try:
-        with net.open_url(req, timeout=timeout) as resp:
+        with net.open_url(req, timeout=timeout, allow_localhost_http=is_local) as resp:
             res = json.loads(resp.read(net.DEFAULT_MAX_JSON_BYTES).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         detail = exc.read(512).decode("utf-8", errors="replace")[:300]
@@ -309,6 +315,7 @@ def _run_hunyuan_endpoint(
     poll_timeout: float = 180.0,
 ) -> list[str]:
     auth_headers: dict[str, str] = {}
+    is_local = _is_localhost_url(base)
     if hf_token.strip():
         auth_headers["Authorization"] = f"Bearer {hf_token.strip()}"
     call_res = net.fetch_json(
@@ -333,6 +340,7 @@ def _run_hunyuan_endpoint(
             ]
         },
         timeout=30.0,
+        allow_localhost_http=is_local,
     )
     event_id = str(call_res.get("event_id") or "").strip() if isinstance(call_res, dict) else ""
     if not event_id:
@@ -341,13 +349,13 @@ def _run_hunyuan_endpoint(
     sse_headers = {"User-Agent": net.USER_AGENT, "Accept": "text/event-stream"}
     sse_headers.update(auth_headers)
     req = urllib.request.Request(
-        net.validate_url(f"{base}/call/{endpoint}/{event_id}"),
+        net.validate_url(f"{base}/call/{endpoint}/{event_id}", allow_localhost_http=is_local),
         headers=sse_headers,
         method="GET",
     )
     current_event = ""
     start_ts = time.monotonic()
-    with net.open_url(req, timeout=poll_timeout) as resp:
+    with net.open_url(req, timeout=poll_timeout, allow_localhost_http=is_local) as resp:
         for raw_line in resp:
             if time.monotonic() - start_ts > poll_timeout:
                 raise RuntimeError("免费云端生成超时，请稍后重试。")
@@ -384,7 +392,8 @@ def generate_free_hunyuan3d_glb(
 ) -> Path:
     """Turn a single image into a 3D ``.glb`` via public Tencent Hunyuan3D-2 Space."""
 
-    base = net.validate_url(space_url).rstrip("/")
+    is_local = _is_localhost_url(space_url)
+    base = net.validate_url(space_url, allow_localhost_http=is_local).rstrip("/")
     if progress_cb:
         progress_cb("正在压缩并上传照片到免费云端（腾讯混元 3D）…")
     remote_path = _gradio_upload(base, image_path, hf_token=hf_token)
@@ -517,6 +526,46 @@ def generate_tripo3d_glb(
     if not model_url:
         raise RuntimeError("Tripo3D 生成超时或未返回模型下载链接。")
 
+    # Stage 2: Automatically run Tripo3D auto-rigging so the 3D character gets a real movable skeleton
+    try:
+        if progress_cb:
+            progress_cb("正在为 Tripo3D 模型自动绑定 3D 骨骼（Auto-Rig）…")
+        rig_res = net.fetch_json(
+            f"{TRIPO_BASE_URL}/task",
+            method="POST",
+            headers={"Authorization": f"Bearer {key}"},
+            payload={
+                "type": "animate_rig",
+                "original_model_task_id": task_id,
+                "out_format": "glb",
+            },
+            timeout=30.0,
+        )
+        rig_task_id = (rig_res.get("data") or {}).get("task_id", "") if isinstance(rig_res, dict) else ""
+        if rig_task_id:
+            rig_deadline = time.monotonic() + min(90.0, poll_timeout)
+            while time.monotonic() < rig_deadline:
+                st = net.fetch_json(
+                    f"{TRIPO_BASE_URL}/task/{rig_task_id}",
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+                rdata = (st.get("data") or {}) if isinstance(st, dict) else {}
+                rstatus = str(rdata.get("status", "")).lower()
+                rprog = int(rdata.get("progress", 0) or 0)
+                if progress_cb:
+                    progress_cb(f"Tripo3D 正在绑定全身骨骼权重… {rprog}%")
+                if rstatus == "success":
+                    rout = rdata.get("output") or {}
+                    rigged_url = rout.get("model") or rout.get("pbr_model") or ""
+                    if rigged_url:
+                        model_url = rigged_url
+                    break
+                if rstatus in {"failed", "cancelled", "unknown"}:
+                    break
+                time.sleep(2.5)
+    except Exception as exc:
+        log.debug("Tripo3D 自动绑骨跳过，使用原 3D 网格：%s", exc)
+
     if progress_cb:
         progress_cb("正在下载并校验生成的 3D .glb 模型…")
     return net.download_file(
@@ -612,6 +661,7 @@ def package_glb_character(
     scale: float = 0.68,
     accent: str = "#6D5DF6",
     preview_source: Path | None = None,
+    category: str = "human",
 ) -> Path:
     """Package any .glb 3D model (from Tripo3D / Hunyuan3D / Meshy) as a Deskling character."""
 
@@ -648,6 +698,7 @@ def package_glb_character(
         "order": 10.0,
         "temper": 1.0,
         "render_mode": "glb3d",
+        "category": "animal" if str(category).strip().lower() in {"animal", "pet"} else "human",
         "canvas": [360, 540],
         "head_rect": [0.18, 0.05, 0.64, 0.34],
         "body_rect": [0.16, 0.38, 0.68, 0.60],

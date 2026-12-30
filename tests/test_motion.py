@@ -79,7 +79,7 @@ class BounceHopTests(unittest.TestCase):
             hop.sample(i / 60.0).x_offset
             for i in range(int(hop.total_time * 60) + 1)
         ]
-        steps = [b - a for a, b in zip(offsets, offsets[1:])]
+        steps = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
         self.assertGreater(max(steps), 0.0)
         self.assertLess(max(steps), hop.distance * 0.25, "单帧位移不应跳变")
 

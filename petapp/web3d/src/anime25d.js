@@ -1189,6 +1189,27 @@ export class Anime25DMesh {
       tRArmRot += (0.12 - groove * 0.14) * g;
     }
 
+    // Typing companion rhythm & screen-edge peek for 2.5D characters
+    if (
+      anim.typingActive &&
+      (mode === 'idle' || mode === 'sit' || mode === 'study') &&
+      !anim.performName &&
+      !anim.edgePeek
+    ) {
+      const k = Math.min(1.0, Math.max((anim.typingCadence || 0) * 1.15, (anim.typingPulse || 0) * 0.85));
+      const tap = Math.sin(t * 13.5);
+      tHeadNodY -= (anim.typingPulse || 0) * 0.014 * k;
+      tLArmRot += (0.18 + Math.max(0, tap) * 0.18) * k;
+      tRArmRot += (0.18 + Math.max(0, -tap) * 0.18) * k;
+      tTorsoBow += 0.04 * k;
+    }
+    if (anim.edgePeek && mode !== 'drag' && mode !== 'fall' && !anim.performName) {
+      const s = anim.edgePeek > 0 ? 1 : -1;
+      tTorsoRot += -s * 0.18;
+      tHeadRot += -s * 0.20;
+      tHipShiftX += -s * 0.04;
+    }
+
     const ps = this.pose;
     ps.lArmRot = damp(ps.lArmRot, tLArmRot, 12, dt);
     ps.rArmRot = damp(ps.rArmRot, tRArmRot, 12, dt);
@@ -1212,7 +1233,10 @@ export class Anime25DMesh {
     ps.rootYaw = damp(ps.rootYaw, tRootYaw, 9, dt);
     ps.rootPitch = damp(ps.rootPitch, tRootPitch, 9, dt);
 
-    const wind = clamp(-vx * 0.00022, -0.09, 0.09);
+    const headGain = clamp(anim.headTrackGain ?? 1.0, 0.0, 2.0);
+    const spineGain = clamp(anim.spineSwayGain ?? 1.0, 0.0, 2.0);
+    const windGain = clamp(anim.windStrength ?? 1.0, 0.0, 2.5);
+    const wind = clamp(-vx * 0.00022, -0.09, 0.09) * windGain + Math.sin(t * 1.45) * 0.009 * windGain;
     const dw = this.dragWeight;
 
     for (let i = 0; i < pos.count; i++) {
@@ -1259,31 +1283,36 @@ export class Anime25DMesh {
 
       const hW = w.head[i];
       if (hW > 0.001) {
-        const ang = ps.headRot * hW;
+        const ang = ps.headRot * headGain * hW;
         const c = Math.cos(ang);
         const s = Math.sin(ang);
         const rx = x - r.neckPivotX;
         const ry = y - r.neckPivotY;
         x = r.neckPivotX + rx * c - ry * s;
-        y = r.neckPivotY + rx * s + ry * c + ps.headNodY * hW;
+        y = r.neckPivotY + rx * s + ry * c + ps.headNodY * headGain * hW;
         // Subtle 2.5D forward depth relief on head so parallax feels genuinely layered
         z += (0.032 + ps.headFwdZ) * hW;
-        x += anim.lookX * 0.022 * hW;
-        y += anim.lookY * 0.012 * hW;
+        x += anim.lookX * 0.022 * headGain * hW;
+        y += anim.lookY * 0.012 * headGain * hW;
       }
 
       const tW = w.torso[i];
       if (tW > 0.001) {
-        const ang = ps.torsoRot * tW;
+        const ang = ps.torsoRot * spineGain * tW;
         const c = Math.cos(ang);
         const s = Math.sin(ang);
         const rx = x - r.hipPivotX;
         const ry = y - r.hipPivotY;
         x = r.hipPivotX + rx * c - ry * s;
         y = r.hipPivotY + rx * s + ry * c;
-        y += ps.torsoStretch * tW - ps.torsoBow * 0.08 * tW;
-        z += ps.torsoBow * 0.14 * tW;
+        y += ps.torsoStretch * spineGain * tW - ps.torsoBow * 0.08 * spineGain * tW;
+        z += ps.torsoBow * 0.14 * spineGain * tW;
         x += wind * (1 - dw) * tW * tW;
+      }
+
+      const hairWIdle = w.hair[i];
+      if (hairWIdle > 0.001 && dw <= 0.005 && windGain > 0.01) {
+        x += Math.sin(t * 2.3 + ny * 4.2) * 0.006 * windGain * hairWIdle;
       }
 
       const chestWeight = Math.sin(clamp((cy - 0.34) / 0.42, 0, 1) * Math.PI);

@@ -35,6 +35,74 @@
   "expressions": {
     "normal": "body.png"
   },
+  "exclusive_accessories": [
+    {
+      "id": "cyber_headphones",
+      "label": "🎧 星紫猫耳电竞耳机",
+      "slot": "headwear",
+      "description": "星紫发光霓虹猫耳耳机，听歌时灯环与猫耳会踩点轻颤"
+    },
+    {
+      "id": "angel_wings",
+      "label": "🪽 梦境光羽小翅膀",
+      "slot": "back",
+      "description": "背后佩戴的珍珠白星紫微光羽翼，会随呼吸柔和扇动"
+    }
+  ],
+  "outfits": [
+    {
+      "id": "default",
+      "label": "💜 经典星紫学院裙",
+      "description": "梦璃原本的星紫元气学院造型"
+    },
+    {
+      "id": "sakura_idol",
+      "label": "🌸 樱粉甜心打歌服",
+      "description": "甜美樱花粉与草莓奶油配色的元气偶像裙",
+      "materials": [
+        {
+          "match": "F00_002_01_Tops_01_CLOTH|F00_002_01_Shoes_01_CLOTH",
+          "mode": "recolor",
+          "targetHue": 338,
+          "satScale": 0.92,
+          "lightBias": 0.1,
+          "preserveGold": true,
+          "preserveWhite": true
+        }
+      ]
+    },
+    {
+      "id": "gothic_noir",
+      "label": "🖤 暗夜哥特洛丽塔",
+      "description": "丝绒深黑与星紫暗纹的暗夜学院装",
+      "materials": [
+        {
+          "match": "F00_002_01_Tops_01_CLOTH|F00_002_01_Shoes_01_CLOTH",
+          "mode": "darken",
+          "targetHue": 272,
+          "satScale": 0.58,
+          "lightScale": 0.36,
+          "preserveGold": true
+        }
+      ]
+    },
+    {
+      "id": "ocean_summer",
+      "label": "🩵 海盐薄荷夏日裙",
+      "description": "清爽海盐青蓝与奶白点缀的夏日学院装",
+      "materials": [
+        {
+          "match": "F00_002_01_Tops_01_CLOTH|F00_002_01_Shoes_01_CLOTH",
+          "mode": "recolor",
+          "targetHue": 188,
+          "satScale": 0.92,
+          "lightBias": 0.08,
+          "preserveGold": true,
+          "preserveWhite": true
+        }
+      ]
+    }
+  ],
   "lines": {
     "greet": [
       "你好呀！我是 3D 形态的梦璃，试试把鼠标移到我附近看看～"
@@ -73,5 +141,13 @@
     ]
   },
   "bust_mode": false,
-  "posture": "stand"
+  "posture": "stand",
+  "figurine_rhythm": {
+    "breath_tempo": 1.18,
+    "gaze_bias_x": 0.08,
+    "gaze_bias_y": 0.03,
+    "blink_interval": 2.4,
+    "micro_interval": 6.5,
+    "personality": "upbeat_star_idol"
+  }
 }

@@ -19,7 +19,7 @@
       user-select: none;
       -webkit-user-select: none;
     }
-    #stage {
+    #stage, #live2d-stage {
       position: fixed;
       inset: 0;
       width: 100%;
@@ -27,9 +27,17 @@
       display: block;
       background: transparent !important;
     }
+    #live2d-stage {
+      display: none;
+      z-index: 1;
+    }
+    #stage {
+      z-index: 2;
+    }
   </style>
 </head>
 <body>
+  <canvas id="live2d-stage"></canvas>
   <canvas id="stage"></canvas>
   <script src="./dist/pet3d.bundle.js"></script>
 </body>

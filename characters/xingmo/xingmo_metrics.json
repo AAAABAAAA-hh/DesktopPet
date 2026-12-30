@@ -1,0 +1,25 @@
+{
+  "chin_z": 0.756,
+  "crown_z": 1.117,
+  "min_z": 0.0,
+  "max_z": 1.1723,
+  "head_h": 0.3609,
+  "total_h": 1.1723,
+  "ratio": 3.248,
+  "body_metrics": {
+    "hips_z": 0.4537,
+    "chest_z": 0.5691,
+    "uchest_z": 0.6549,
+    "neck_z": 0.7292,
+    "head_z": 0.7768,
+    "uarm_x": 0.0915,
+    "larm_x": 0.2177,
+    "hand_x": 0.3407,
+    "arm_z": 0.7021,
+    "leg_x": 0.0737,
+    "foot_x": 0.0443,
+    "foot_z": 0.0897
+  },
+  "vrm_bytes": 16559624,
+  "vrm_path": "D:\\dppro1\\DesktopPet\\characters\\xingmo\\model.vrm"
+}

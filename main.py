@@ -38,6 +38,26 @@ def _configure_frozen_webengine_env() -> None:
     if not getattr(sys, "frozen", False):
         return
     meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    # Prepend bundled Qt6/PyInstaller DLL directories to PATH so child
+    # QtWebEngineProcess.exe always resolves Qt6WebEngineCore.dll / ICU / MSVC
+    # DLLs on clean machines without Anaconda or system Qt installed.
+    dll_dirs = [
+        meipass / "PyQt6" / "Qt6" / "bin",
+        meipass / "PyQt6" / "Qt6" / "lib" / "qt6",
+        meipass,
+    ]
+    existing_dirs = [str(d) for d in dll_dirs if d.is_dir()]
+    if existing_dirs:
+        cur_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = os.pathsep.join(existing_dirs) + (os.pathsep + cur_path if cur_path else "")
+        add_dll_dir = getattr(os, "add_dll_directory", None)
+        if callable(add_dll_dir):
+            for d in existing_dirs:
+                try:
+                    add_dll_dir(d)
+                except OSError:
+                    pass
+
     roots = [meipass / "PyQt6" / "Qt6", meipass]
     if "QTWEBENGINEPROCESS_PATH" not in os.environ:
         for base in roots:
@@ -99,11 +119,13 @@ from petapp.paths import (
     ITEMS_DIR,
     LOCK_FILE,
     LOG_FILE,
+    PRIVATE_CHARACTERS_DIR,
     SETTINGS_FILE,
     ensure_characters_dir,
     ensure_data_dir,
 )
 from petapp.theme import apply_app_style
+from petapp.single_instance import SingleInstanceServer, notify_running_instance
 from petapp.tray import TrayController
 from petapp import win32
 
@@ -194,11 +216,14 @@ def main(argv: list[str] | None = None) -> int:
     install_excepthook(app)
 
     lock: QLockFile | None = None
+    instance_server: SingleInstanceServer | None = None
     if not args.allow_multiple:
         lock = QLockFile(str(LOCK_FILE))
         lock.setStaleLockTime(30_000)
         if not lock.tryLock(120):
-            log.info("已有实例正在运行")
+            log.info("已有实例正在运行，尝试唤醒现有桌宠")
+            if notify_running_instance():
+                return 0
             QMessageBox.information(
                 None,
                 "桌面宠物已经在桌面上了",
@@ -223,6 +248,13 @@ def main(argv: list[str] | None = None) -> int:
             QMessageBox.critical(None, "素材加载失败", f"{exc}\n\n素材目录：{ITEMS_DIR}")
             return 1
         characters = load_characters(ensure_characters_dir())
+        if PRIVATE_CHARACTERS_DIR.is_dir():
+            seen_slugs = {c.slug for c in characters}
+            for priv_char in load_characters(PRIVATE_CHARACTERS_DIR):
+                if priv_char.slug not in seen_slugs:
+                    characters.append(priv_char)
+                    seen_slugs.add(priv_char.slug)
+            characters.sort(key=lambda c: (c.order, c.name))
         if not characters:
             QMessageBox.critical(
                 None,
@@ -252,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
             settings.first_run = False
             settings.save(SETTINGS_FILE)
         manager = PetManager(app, characters, catalog, settings, SETTINGS_FILE)
+        if not args.allow_multiple:
+            instance_server = SingleInstanceServer(manager.wake_from_second_launch, parent=app)
+            instance_server.start()
         tray = TrayController(manager)
         manager.attach_tray(tray)
         tray.show()
@@ -280,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
         log.info("退出，代码 %s", code)
         return int(code)
     finally:
+        if instance_server is not None:
+            instance_server.close()
         if lock is not None:
             lock.unlock()
 

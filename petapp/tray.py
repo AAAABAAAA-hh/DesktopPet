@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from typing import Any, Callable
 
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
@@ -118,53 +118,71 @@ class TrayController:
         chat = self._action("💬 和当前桌宠聊天…", self.manager.show_chat, enabled=count > 0)
         self.menu.addAction(chat)
 
-        summon_menu = self._new_submenu("召唤同学到桌面")
-        if not self.manager.characters:
-            empty = summon_menu.addAction("没有可用角色")
-            empty.setEnabled(False)
-        else:
+        humans = [c for c in self.manager.characters if not c.is_animal]
+        animals = [c for c in self.manager.characters if c.is_animal]
+
+        def _fill_summon(target_menu: QMenu, group: list[Any], empty_text: str) -> None:
+            if not group:
+                empty = target_menu.addAction(empty_text)
+                if empty is not None:
+                    empty.setEnabled(False)
+                return
             at_capacity = count >= self.manager.settings.max_pets
-            for character in self.manager.characters:
+            for character in group:
                 window = self.manager.window_for_slug(character.slug)
                 if window is not None and window.isVisible():
                     label = f"收起 {character.name}"
-                    action = QAction(self.manager.character_icon(character), label, summon_menu)
+                    action = QAction(self.manager.character_icon(character), label, target_menu)
                     action.triggered.connect(
                         lambda _=False, w=window: self.manager.collapse_window(w)
                     )
                 else:
                     label = f"显示 {character.name}" if window is not None else f"召唤 {character.name}"
-                    action = QAction(self.manager.character_icon(character), label, summon_menu)
+                    action = QAction(self.manager.character_icon(character), label, target_menu)
                     action.setEnabled(window is not None or not at_capacity)
                     if window is None and at_capacity:
                         action.setToolTip(f"最多同时召唤 {self.manager.settings.max_pets} 位")
                     action.triggered.connect(
                         lambda _=False, c=character: self.manager.summon_character(c)
                     )
-                summon_menu.addAction(action)
-        self.menu.addMenu(summon_menu)
+                target_menu.addAction(action)
 
-        switch_menu = self._new_submenu("切换宿主")
-        if count == 0:
-            empty = switch_menu.addAction("桌面上还没有人")
-            empty.setEnabled(False)
-        else:
+        def _fill_switch(target_menu: QMenu, group: list[Any], empty_text: str) -> None:
+            if count == 0:
+                empty = target_menu.addAction("桌面上还没有桌宠")
+                if empty is not None:
+                    empty.setEnabled(False)
+                return
+            if not group:
+                empty = target_menu.addAction(empty_text)
+                if empty is not None:
+                    empty.setEnabled(False)
+                return
             current_slug = active.config.slug if active is not None else ""
             present_slugs = {window.config.slug for window in self.manager.windows}
-            for character in self.manager.characters:
+            for character in group:
                 suffix = "  · 已在桌面" if character.slug in present_slugs else ""
                 action = QAction(
                     self.manager.character_icon(character),
                     f"{character.name}{suffix}",
-                    switch_menu,
+                    target_menu,
                 )
                 action.setCheckable(True)
                 action.setChecked(character.slug == current_slug)
                 action.triggered.connect(
                     lambda _=False, slug=character.slug: self.manager.switch_character(slug)
                 )
-                switch_menu.addAction(action)
-        self.menu.addMenu(switch_menu)
+                target_menu.addAction(action)
+
+        summon_root = self._new_submenu("➕ 召唤到桌面")
+        _fill_summon(summon_root.addMenu("🧍 召唤人物"), humans, "没有可用人物")
+        _fill_summon(summon_root.addMenu("🐾 召唤动物"), animals, "暂无动物萌宠，去设置导入")
+        self.menu.addMenu(summon_root)
+
+        switch_root = self._new_submenu("🔄 切换桌宠")
+        _fill_switch(switch_root.addMenu("🧍 人物模型"), humans, "没有可用人物")
+        _fill_switch(switch_root.addMenu("🐾 动物萌宠"), animals, "暂无动物萌宠，去设置导入")
+        self.menu.addMenu(switch_root)
 
         self.menu.addSeparator()
 
@@ -231,6 +249,15 @@ class TrayController:
             tooltip="只读监测系统播放电平，放音乐时桌宠自动踩点点头摇摆。",
         )
         self.menu.addAction(music)
+        typing = self._action(
+            "⌨️ 打字陪敲伴奏",
+            self.manager.set_typing_companion_enabled,
+            checkable=True,
+            checked=self.manager.settings.typing_companion_enabled,
+            enabled=win32.IS_WINDOWS,
+            tooltip="仅监测匿名敲击节拍（绝不记录按键内容），写代码打字时桌宠同步陪敲加油。",
+        )
+        self.menu.addAction(typing)
         health = self._action(
             "💧 喝水 / 久坐提醒",
             self.manager.set_health_reminder_enabled,
@@ -239,6 +266,15 @@ class TrayController:
             tooltip="定时伸懒腰并语音提醒喝水、活动肩颈（可在偏好设置调节间隔）。",
         )
         self.menu.addAction(health)
+        dnd = self._action(
+            "🛡️ 全屏自动免打扰",
+            self.manager.set_fullscreen_dnd_enabled,
+            checkable=True,
+            checked=self.manager.settings.fullscreen_dnd_enabled,
+            enabled=win32.IS_WINDOWS,
+            tooltip="全屏玩游戏、看电影或共享演示时自动静默隐藏并暂停 3D 渲染，退出全屏立即恢复。",
+        )
+        self.menu.addAction(dnd)
         tts = self._action(
             "🗣️ 真人语音朗读 (TTS)",
             self.manager.set_tts_enabled,

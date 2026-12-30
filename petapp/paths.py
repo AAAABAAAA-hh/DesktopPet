@@ -86,14 +86,24 @@ SHARED_USER_DATA_DIR = _user_data_dir()
 #: Cross-version companion affection & progression profile (auto-migrated & synced).
 PROFILE_FILE = SHARED_USER_DATA_DIR / "profile.json"
 PROFILE_BACKUP_FILE = SHARED_USER_DATA_DIR / "profile.backup.json"
+#: Cross-version persisted AI chat history, scheduled reminders, and mini todo list.
+CHAT_MEMORY_FILE = SHARED_USER_DATA_DIR / "chat_memory.json"
+REMINDERS_FILE = SHARED_USER_DATA_DIR / "reminders.json"
+TODOS_FILE = SHARED_USER_DATA_DIR / "todos.json"
+#: Cross-version optional Live2D Cubism Core JS runtime directory.
+LIVE2D_RUNTIME_DIR = SHARED_USER_DATA_DIR / "live2d"
+BUNDLED_LIVE2D_DIR = APP_ROOT / "petapp" / "web3d" / "vendor"
 
 if FROZEN:
     DATA_DIR = SHARED_USER_DATA_DIR
     #: Editable copy of the characters, seeded from the bundle on first run.
     CHARACTERS_DIR = DATA_DIR / "characters"
+    PRIVATE_CHARACTERS_DIR = DATA_DIR / "private_characters"
 else:
     DATA_DIR = APP_ROOT / "data"
     CHARACTERS_DIR = BUNDLED_CHARACTERS_DIR
+    #: Gitignored local directory for private / copyrighted third-party IP characters.
+    PRIVATE_CHARACTERS_DIR = APP_ROOT / "private_characters"
 
 #: Writable directory for user-downloaded / user-imported custom animations and labels.
 USER_ANIMATIONS_DIR = DATA_DIR / "animations"
@@ -128,11 +138,23 @@ def ensure_cc0_thumbs_cache_dir() -> Path:
     return CC0_THUMBS_CACHE_DIR
 
 
+def ensure_live2d_runtime_dir() -> Path:
+    """Return the writable cross-version Live2D Cubism Core runtime directory."""
+
+    LIVE2D_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    return LIVE2D_RUNTIME_DIR
+
+
 _MODEL_3D_FILES: tuple[str, ...] = ("model.vrm", "model.glb", "anime25d.json")
 
 
 def _folder_has_3d_asset(folder: Path) -> bool:
-    return any((folder / name).is_file() for name in _MODEL_3D_FILES)
+    if any((folder / name).is_file() for name in _MODEL_3D_FILES):
+        return True
+    if any(folder.glob("*.model3.json")):
+        return True
+    l2d = folder / "live2d"
+    return l2d.is_dir() and any(l2d.rglob("*.model3.json"))
 
 
 def ensure_characters_dir() -> Path:

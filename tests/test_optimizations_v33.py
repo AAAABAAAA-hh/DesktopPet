@@ -62,7 +62,7 @@ class OptimizationV33Tests(unittest.TestCase):
         cls.characters = load_characters(paths.CHARACTERS_DIR)
         cls.common = CommonAssets(cls.catalog, paths.ICON_FILE)
 
-    def _make_window(self, slug: str = "elaina", *, audio: SoundPlayer | None = None, settings: Settings | None = None) -> PetWindow:
+    def _make_window(self, slug: str = "xingmo", *, audio: SoundPlayer | None = None, settings: Settings | None = None) -> PetWindow:
         cfg = next(c for c in self.characters if c.slug == slug)
         assets = CharacterAssets(cfg, self.catalog, self.common)
 
@@ -161,9 +161,9 @@ class OptimizationV33Tests(unittest.TestCase):
             now = time.monotonic()
             player._active_track = track
             player._active_track_started = now - 0.15
-            player._active_track_slug = "xiaoman"
+            player._active_track_slug = "xingmo"
 
-            win = self._make_window("xiaoman", audio=player)
+            win = self._make_window("xingmo", audio=player)
             self.addCleanup(win.dispose)
             fake_view = mock.MagicMock()
             win._renderer = renderer.Web3DRenderer(fake_view)
@@ -179,9 +179,12 @@ class OptimizationV33Tests(unittest.TestCase):
     def test_25d_mouth_landmarks_and_calibration_roundtrip(self) -> None:
         if not vision.opencv_available():
             self.skipTest("OpenCV not available")
-        elaina_dir = paths.CHARACTERS_DIR / "elaina"
+        elaina_dir = paths.CHARACTERS_DIR / "xingmo"
         img_path = web3d_view.anime25d_image_path(elaina_dir)
-        assert img_path is not None
+        if img_path is None:
+            cand = elaina_dir / "body_full.png"
+            img_path = cand if cand.is_file() else (elaina_dir / "body.png")
+        assert img_path.is_file()
         qimg = QImage(str(img_path))
         rig = vision.detect_face_landmarks(qimg)
         assert rig is not None
@@ -220,7 +223,7 @@ class OptimizationV33Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_pomodoro_lifecycle_hud_confetti_and_settings_roundtrip(self) -> None:
         settings = Settings(first_run=False, auto_watch=False)
-        win = self._make_window("elaina", settings=settings)
+        win = self._make_window("xingmo", settings=settings)
         self.addCleanup(win.dispose)
 
         win.start_pomodoro(25.0)
@@ -270,8 +273,9 @@ class OptimizationV33Tests(unittest.TestCase):
     # 4. Multi-pet social encounter detection & choreography
     # ------------------------------------------------------------------
     def test_multi_pet_social_encounter_proximity_cooldown_and_reply(self) -> None:
-        win_a = self._make_window("xiaoman")
-        win_b = self._make_window("elaina")
+        other_slug = next(c.slug for c in self.characters if c.slug != "xingmo")
+        win_a = self._make_window(other_slug)
+        win_b = self._make_window("xingmo")
         self.addCleanup(win_a.dispose)
         self.addCleanup(win_b.dispose)
         win_a.show()
@@ -283,7 +287,7 @@ class OptimizationV33Tests(unittest.TestCase):
 
         # Too far apart -> no encounter
         win_a.move(100, 400)
-        win_b.move(1400, 400)
+        win_b.move(2600, 400)
         self.assertIsNone(coord.find_encounter_pair([win_a, win_b], now=100.0))
 
         # Move close together -> encounter detected
@@ -325,9 +329,16 @@ class OptimizationV33Tests(unittest.TestCase):
                 "petapp/web3d/dist/pet3d.bundle.js",
                 "petapp/web3d/index.html",
                 "_internal/PyQt6/Qt6/bin/QtWebEngineProcess.exe",
+                "_internal/PyQt6/Qt6/bin/Qt6WebEngineCore.dll",
                 "_internal/PyQt6/Qt6/resources/icudtl.dat",
                 "_internal/PyQt6/Qt6/resources/qtwebengine_resources.pak",
+                "_internal/PyQt6/Qt6/translations/qtwebengine_locales/en-US.pak",
                 "characters/xiaoman/model.vrm",
+                "assets/animations/idle_loop.vrma",
+                "assets/templates/shibainu.glb",
+                "assets/templates/fox.glb",
+                "assets/templates/husky.glb",
+                "assets/models/mobilenetv2-12.onnx",
             ):
                 p = dist_dir / rel
                 p.parent.mkdir(parents=True, exist_ok=True)

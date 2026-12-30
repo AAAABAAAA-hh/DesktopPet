@@ -112,43 +112,54 @@ class GuiSmokeTests(unittest.TestCase):
     # rendering / head regression
     # ------------------------------------------------------------------
     def test_window_can_render_and_default_head_is_visible(self) -> None:
-        window = self.make_window()
-        pixmap = QPixmap(window.size())
-        pixmap.fill(Qt.GlobalColor.transparent)
-        window.render(pixmap)
-        image = pixmap.toImage()
-        self.assertGreater(image.width(), 100)
-        self.assertGreater(image.height(), 200)
-        opaque = 0
-        for y in range(0, image.height(), 7):
-            for x in range(0, image.width(), 7):
-                if image.pixelColor(x, y).alpha() > 30:
-                    opaque += 1
-        self.assertGreater(opaque, 20)
+        from tests._fixtures import create_synthetic_character
 
-        # Regression: the drawn head must be painted above the neck.  This
-        # fails if the expression layer is blank / missing.
-        hx, hy, hw, hh = window.config.head_rect
-        left = int(window._side + hx * window._pet_w)
-        top = int(window._top_space + hy * window._pet_h)
-        right = int(window._side + (hx + hw) * window._pet_w)
-        bottom = int(window._top_space + (hy + hh) * window._pet_h)
-        head_pixels = 0
-        for y in range(max(0, top), min(image.height(), bottom), 4):
-            for x in range(max(0, left), min(image.width(), right), 4):
-                if image.pixelColor(x, y).alpha() > 40:
-                    head_pixels += 1
-        self.assertGreater(head_pixels, 40, "默认头图必须在脖子以上正常渲染")
+        tmp = DATA / "_render_head_test"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            char_dir = create_synthetic_character(tmp / "render_char", with_heads=True)
+            window = self.make_window(character=load_character(char_dir))
+            pixmap = QPixmap(window.size())
+            pixmap.fill(Qt.GlobalColor.transparent)
+            window.render(pixmap)
+            image = pixmap.toImage()
+            self.assertGreater(image.width(), 100)
+            self.assertGreater(image.height(), 200)
+            opaque = 0
+            for y in range(0, image.height(), 7):
+                for x in range(0, image.width(), 7):
+                    if image.pixelColor(x, y).alpha() > 30:
+                        opaque += 1
+            self.assertGreater(opaque, 20)
+
+            # Regression: the drawn head must be painted above the neck.  This
+            # fails if the expression layer is blank / missing.
+            hx, hy, hw, hh = window.config.head_rect
+            left = int(window._side + hx * window._pet_w)
+            top = int(window._top_space + hy * window._pet_h)
+            right = int(window._side + (hx + hw) * window._pet_w)
+            bottom = int(window._top_space + (hy + hh) * window._pet_h)
+            head_pixels = 0
+            for y in range(max(0, top), min(image.height(), bottom), 4):
+                for x in range(max(0, left), min(image.width(), right), 4):
+                    if image.pixelColor(x, y).alpha() > 40:
+                        head_pixels += 1
+            self.assertGreater(head_pixels, 40, "默认头图必须在脖子以上正常渲染")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_blank_expression_layer_falls_back_to_a_visible_head(self) -> None:
+        from tests._fixtures import create_synthetic_character
+
         tmp = DATA / "_blank_head_test"
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(CHARACTERS_DIR / "azhai", tmp / "azhai")
-        blank = QImage(720, 1080, QImage.Format.Format_ARGB32)
+        create_synthetic_character(tmp / "sample_head", with_heads=True)
+        (tmp / "sample_head" / "heads").mkdir(parents=True, exist_ok=True)
+        blank = QImage(360, 540, QImage.Format.Format_ARGB32)
         blank.fill(Qt.GlobalColor.transparent)
-        self.assertTrue(blank.save(str(tmp / "azhai" / "heads" / "normal.png"), "PNG"))
+        self.assertTrue(blank.save(str(tmp / "sample_head" / "heads" / "normal.png"), "PNG"))
         try:
-            config = load_character(tmp / "azhai")
+            config = load_character(tmp / "sample_head")
             assets = CharacterAssets(config, self.catalog, self.common)
             head = assets.compose_head("normal").toImage()
             opaque = sum(
@@ -162,36 +173,46 @@ class GuiSmokeTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_wardrobe_sprites_scale_to_each_character_socket(self) -> None:
-        azhai = next(c for c in self.characters if c.slug == "azhai")
-        elaina = next(c for c in self.characters if c.slug == "elaina")
-        hat = self.catalog.item("witch_hat")
-        self.assertIsNotNone(hat)
-        source = self.common.pixmap(hat.file)
-        azhai_assets = CharacterAssets(azhai, self.catalog, self.common)
-        elaina_assets = CharacterAssets(elaina, self.catalog, self.common)
-        azhai_rect = azhai_assets.mounted_rect(
-            hat.mount, source, fit=hat.fit, offset=hat.offset
-        )
-        elaina_rect = elaina_assets.mounted_rect(
-            hat.mount, source, fit=hat.fit, offset=hat.offset
-        )
-        self.assertGreater(azhai_rect.width(), 0.0)
-        self.assertLess(azhai_rect.width(), azhai.canvas[0] * 0.9)
-        self.assertNotAlmostEqual(
-            azhai_rect.width(), elaina_rect.width(), places=2,
-            msg="同一个道具必须按各角色 mount_points 自动缩放",
-        )
-        # It is centred on the named socket, never stretched to the full canvas.
-        socket = elaina.mount_point("head_top")
-        target = QPointF(
-            socket.x * elaina.canvas[0] + hat.offset[0] * socket.width * elaina.canvas[0],
-            socket.y * elaina.canvas[1] + hat.offset[1] * socket.width * elaina.canvas[0],
-        )
-        self.assertAlmostEqual(elaina_rect.center().x(), target.x(), places=3)
-        self.assertAlmostEqual(elaina_rect.center().y(), target.y(), places=3)
+        from tests._fixtures import create_synthetic_character
+
+        tmp = DATA / "_wardrobe_socket_test"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            sample = load_character(
+                create_synthetic_character(tmp / "sample_char", canvas=[360, 540])
+            )
+            elaina = next(c for c in self.characters if c.slug == "xingmo")
+            hat = self.catalog.item("witch_hat")
+            self.assertIsNotNone(hat)
+            assert hat is not None
+            source = self.common.pixmap(hat.file)
+            azhai_assets = CharacterAssets(sample, self.catalog, self.common)
+            elaina_assets = CharacterAssets(elaina, self.catalog, self.common)
+            azhai_rect = azhai_assets.mounted_rect(
+                hat.mount, source, fit=hat.fit, offset=hat.offset
+            )
+            elaina_rect = elaina_assets.mounted_rect(
+                hat.mount, source, fit=hat.fit, offset=hat.offset
+            )
+            self.assertGreater(azhai_rect.width(), 0.0)
+            self.assertLess(azhai_rect.width(), sample.canvas[0] * 0.9)
+            self.assertNotAlmostEqual(
+                azhai_rect.width(), elaina_rect.width(), places=2,
+                msg="同一个道具必须按各角色 mount_points 自动缩放",
+            )
+            # It is centred on the named socket, never stretched to the full canvas.
+            socket = elaina.mount_point("head_top")
+            target = QPointF(
+                socket.x * elaina.canvas[0] + hat.offset[0] * socket.width * elaina.canvas[0],
+                socket.y * elaina.canvas[1] + hat.offset[1] * socket.width * elaina.canvas[0],
+            )
+            self.assertAlmostEqual(elaina_rect.center().x(), target.x(), places=3)
+            self.assertAlmostEqual(elaina_rect.center().y(), target.y(), places=3)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_hand_accessory_is_centred_on_the_hand_socket(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         assets = CharacterAssets(elaina, self.catalog, self.common)
         item = self.catalog.item("milktea_hold")
         self.assertIsNotNone(item)
@@ -251,7 +272,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertNotIn(window.mode, {"walk", "climb"})
 
     def test_autonomous_walk_sit_and_idle_doodles(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         now = time.monotonic()
 
@@ -285,7 +306,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertAlmostEqual(window._next_decision, now + 9.0, delta=0.2)
 
     def test_native_ratio_renders_and_head_inertia_is_bounded(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         pixmap = QPixmap(window.size())
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -321,7 +342,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(window._hop_y, 0.0)
 
     def test_idle_engine_schedule_and_sit_expiry(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         now = time.monotonic()
         window._interrupt_autonomy()
@@ -343,13 +364,13 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertGreater(window._next_decision, time.monotonic())
 
     def test_idle_and_walk_have_a_low_frequency_anchor_bob(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         window._set_mode("idle")
         samples = [window._anchor_bob(0.4 + i / 120.0) for i in range(360)]
         crossings = sum(
             1
-            for a, b in zip(samples, samples[1:])
+            for a, b in zip(samples, samples[1:], strict=False)
             if (a <= 0.0 < b) or (a >= 0.0 > b)
         )
         measured_hz = crossings / 2.0 / 3.0
@@ -360,11 +381,12 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(window._anchor_bob(1.0), 0.0, "悬空由拖拽倾角接管")
 
     def test_custom_multi_pose_idle_drag_and_sit_switch(self) -> None:
+        from tests._fixtures import create_synthetic_character
+
         tmp = DATA / "_multi_pose_switch_test"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        shutil.copytree(CHARACTERS_DIR / "azhai", tmp / "char")
-        character_folder = tmp / "char"
+        character_folder = create_synthetic_character(tmp / "char", with_heads=True)
         config_file = character_folder / "config.json"
         raw = json.loads(config_file.read_text(encoding="utf-8"))
         raw["layers"] = {"body": "body.png"}
@@ -395,7 +417,7 @@ class GuiSmokeTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_pose_switch_for_drag_and_walk_textures(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         self.assertEqual(window._current_pose(), "idle")
         window._set_mode("drag")
@@ -408,19 +430,21 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(window.mode, "idle")
 
     def test_new_pose_file_overrides_a_rigged_builtin_walk(self) -> None:
+        from tests._fixtures import create_synthetic_character
+
         tmp = DATA / "_rig_pose_override_test"
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(CHARACTERS_DIR / "xiaoman", tmp / "xiaoman")
+        create_synthetic_character(tmp / "rigged_sample", rigged=True, with_heads=True)
         try:
-            original = load_character(tmp / "xiaoman")
+            original = load_character(tmp / "rigged_sample")
             original_window = self.make_window(character=original)
             self.assertTrue(original_window.assets.has_rig)
             self.assertFalse(
                 original_window._uses_pose_texture("walk_left"),
                 "内置 body_walk 层继续使用关节动画",
             )
-            shutil.copyfile(tmp / "xiaoman" / "body.png", tmp / "xiaoman" / "walk_left.png")
-            updated = load_character(tmp / "xiaoman")
+            shutil.copyfile(tmp / "rigged_sample" / "body.png", tmp / "rigged_sample" / "walk_left.png")
+            updated = load_character(tmp / "rigged_sample")
             updated_window = self.make_window(character=updated)
             self.assertTrue(updated.has_dedicated_pose("walk_left"))
             self.assertTrue(
@@ -446,80 +470,99 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertFalse(window._valid_press_point(QPointF(window.width() - 1, 2)))
 
     def test_rig_layers_are_used_and_animate(self) -> None:
-        window = self.make_window()
-        self.assertTrue(window.assets.has_rig)
-        self.assertIn("torso", window.config.parts)
-        idle = QPixmap(window.size())
-        idle.fill(Qt.GlobalColor.transparent)
-        window.render(idle)
-        bobs = []
-        for frame in range(90):
-            window._rig_pose = window._rig.update(1 / 60, mode="idle", now=frame / 60)
-            bobs.append(window.rig_pose.bob)
-        self.assertGreater(max(bobs) - min(bobs), 1.0, "待机应该有呼吸浮动")
-        window._set_mode("drag")
-        angles = []
-        for frame in range(90):
-            window._rig_pose = window._rig.update(
-                1 / 60, vx=1500, mode="drag", now=frame / 60
+        from tests._fixtures import create_synthetic_character
+
+        tmp = DATA / "_rig_anim_test"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            char_dir = create_synthetic_character(
+                tmp / "rigged", rigged=True, with_heads=True, canvas=[720, 1080]
             )
-            angles.append(window.rig_pose.body_angle)
-            self.assertLessEqual(abs(window.rig_pose.body_angle), 10.0)
-            self.assertEqual(window.rig_pose.squash, 0.0)
-            self.assertEqual(window.rig_pose.scale_y, 1.0)
-        self.assertLess(min(angles), -3.0, "向右拖时身体应该平滑地向后倾")
-        self.assertLessEqual(max(abs(a) for a in angles), 10.0 + 1e-6)
-        self.assertGreater(window.rig_pose.drag, 0.9, "拖拽姿态应该完全混入")
-        self.assertLess(abs(window.rig_pose.arm_left), 0.1)
-        self.assertLess(abs(window.rig_pose.head_tilt), 0.1)
-        self.assertEqual(
-            window._current_expression(),
-            "normal",
-            "抓起时保持原始干净脸部，额外表现靠汗滴氛围图元",
-        )
-        dragged = QPixmap(window.size())
-        dragged.fill(Qt.GlobalColor.transparent)
-        window.render(dragged)
-        self.assertNotEqual(idle.toImage(), dragged.toImage(), "拖拽姿势应该真的画出来")
-        window._rig.land(620.0)
-        window._rig_pose = window._rig.update(1 / 60, mode="idle", now=0.0)
-        self.assertGreater(window.rig_pose.squash, 0.05, "落地应该蹲一下")
-        self.assertLess(window.rig_pose.scale_y, 0.97)
+            window = self.make_window(character=load_character(char_dir))
+            self.assertTrue(window.assets.has_rig)
+            self.assertIn("torso", window.config.parts)
+            idle = QPixmap(window.size())
+            idle.fill(Qt.GlobalColor.transparent)
+            window.render(idle)
+            bobs = []
+            for frame in range(180):
+                window._rig_pose = window._rig.update(1 / 60, mode="idle", now=frame / 60)
+                bobs.append(window.rig_pose.bob)
+            self.assertGreater(max(bobs) - min(bobs), 1.0, "待机应该有呼吸浮动")
+            window._set_mode("drag")
+            angles = []
+            for frame in range(90):
+                window._rig_pose = window._rig.update(
+                    1 / 60, vx=1500, mode="drag", now=frame / 60
+                )
+                angles.append(window.rig_pose.body_angle)
+                self.assertLessEqual(abs(window.rig_pose.body_angle), 10.0)
+                self.assertEqual(window.rig_pose.squash, 0.0)
+                self.assertEqual(window.rig_pose.scale_y, 1.0)
+            self.assertLess(min(angles), -3.0, "向右拖时身体应该平滑地向后倾")
+            self.assertLessEqual(max(abs(a) for a in angles), 10.0 + 1e-6)
+            self.assertGreater(window.rig_pose.drag, 0.9, "拖拽姿态应该完全混入")
+            self.assertLess(abs(window.rig_pose.arm_left), 0.1)
+            self.assertLess(abs(window.rig_pose.head_tilt), 0.1)
+            self.assertEqual(
+                window._current_expression(),
+                "normal",
+                "抓起时保持原始干净脸部，额外表现靠汗滴氛围图元",
+            )
+            dragged = QPixmap(window.size())
+            dragged.fill(Qt.GlobalColor.transparent)
+            window.render(dragged)
+            self.assertNotEqual(idle.toImage(), dragged.toImage(), "拖拽姿势应该真的画出来")
+            window._rig.land(620.0)
+            window._rig_pose = window._rig.update(1 / 60, mode="idle", now=0.0)
+            self.assertGreater(window.rig_pose.squash, 0.05, "落地应该蹲一下")
+            self.assertLess(window.rig_pose.scale_y, 0.97)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_drag_keeps_clean_face_and_uses_sweat_overlay(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
-        window = self.make_window(character=elaina)
-        self.assertIsNotNone(self.catalog.sweat_file)
-        self.assertTrue(self.catalog.sweat_file.is_file())
-        window._set_mode("drag")
-        self.assertEqual(
-            window._current_expression(),
-            "normal",
-            "抓起时不得切换到假表情或涂改 head.png",
-        )
-        self.assertTrue(elaina.face_static)
-        self.assertNotIn("blink", elaina.expressions, "已删除自动派生表情")
-        normal_face = window.assets.compose_head("normal").toImage()
-        for expression in ("blink", "angry", "sleep", "happy", "hit"):
-            self.assertEqual(
-                window.assets.compose_head(expression).toImage(),
-                normal_face,
-                f"{expression} 也必须回退到原始 head.png",
+        from tests._fixtures import create_synthetic_character
+
+        tmp = DATA / "_drag_face_test"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            static_char = load_character(
+                create_synthetic_character(tmp / "static_char", with_heads=True, face_static=True)
             )
-        window._start_sweat()
-        window._update_sweat(time.monotonic(), 0.2)
-        self.assertTrue(window._sweat_visible)
-        self.assertGreater(window._sweat_alpha, 0.5)
-        pm = QPixmap(window.size())
-        pm.fill(Qt.GlobalColor.transparent)
-        window.render(pm)
-        self.assertGreater(pm.toImage().width(), 100)
-        window._fade_sweat()
-        window._update_sweat(time.monotonic(), 0.4)
-        self.assertLess(window._sweat_alpha, 1.0, "落地后汗滴应淡出")
-        self.assertEqual(window._ticker.interval(), 33, "低频悬空不再需要 60fps")
-        window._set_mode("idle")
-        self.assertEqual(window._ticker.interval(), 33)
+            window = self.make_window(character=static_char)
+            self.assertIsNotNone(self.catalog.sweat_file)
+            self.assertTrue(self.catalog.sweat_file.is_file())
+            window._set_mode("drag")
+            self.assertEqual(
+                window._current_expression(),
+                "normal",
+                "抓起时不得切换到假表情或涂改 head.png",
+            )
+            self.assertTrue(static_char.face_static)
+            self.assertNotIn("blink", static_char.expressions, "已删除自动派生表情")
+            normal_face = window.assets.compose_head("normal").toImage()
+            for expression in ("blink", "angry", "sleep", "happy", "hit"):
+                self.assertEqual(
+                    window.assets.compose_head(expression).toImage(),
+                    normal_face,
+                    f"{expression} 也必须回退到原始 head.png",
+                )
+            window._start_sweat()
+            window._update_sweat(time.monotonic(), 0.2)
+            self.assertTrue(window._sweat_visible)
+            self.assertGreater(window._sweat_alpha, 0.5)
+            pm = QPixmap(window.size())
+            pm.fill(Qt.GlobalColor.transparent)
+            window.render(pm)
+            self.assertGreater(pm.toImage().width(), 100)
+            window._fade_sweat()
+            window._update_sweat(time.monotonic(), 0.4)
+            self.assertLess(window._sweat_alpha, 1.0, "落地后汗滴应淡出")
+            self.assertEqual(window._ticker.interval(), 33, "低频悬空不再需要 60fps")
+            window._set_mode("idle")
+            self.assertEqual(window._ticker.interval(), 33)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # actions / bubbles
@@ -544,7 +587,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(window.accessories, ())
 
     def test_custom_character_without_costumes_cannot_wear_catalogue_items(self) -> None:
-        custom = next(c for c in self.characters if c.slug == "azhai")
+        custom = next(c for c in self.characters if not c.has_costumes)
         window = self.make_window(character=custom)
         self.assertFalse(custom.has_costumes)
         self.assertEqual(window.accessories, (), "自定义立绘不得残留任何挂件")
@@ -567,7 +610,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertFalse(window.sleeping)
 
     def test_sleep_has_no_bed_or_blanket_layer(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         window.sleep_now()
         window._particles.clear()
@@ -585,7 +628,7 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertGreater(pixmap.toImage().width(), 100)
 
     def test_three_rapid_pokes_trigger_angry_combo(self) -> None:
-        elaina = next(c for c in self.characters if c.slug == "elaina")
+        elaina = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=elaina)
         window._bubble = None
         for _ in range(3):
@@ -611,7 +654,7 @@ class GuiSmokeTests(unittest.TestCase):
         profile = MotionProfile.from_mapping(
             {"tap": {"width": 0.08, "height": 0.03, "duration": 0.22}}
         )
-        base = next(c for c in self.characters if c.slug == "elaina")
+        base = next(c for c in self.characters if c.slug == "xingmo")
         window = self.make_window(character=replace(base, motion=profile))
         now = time.monotonic()
         window._register_click(now)
@@ -818,7 +861,7 @@ class GuiSmokeTests(unittest.TestCase):
             try:
                 self.assertIn("导入新角色", dialog._import_button.text())
                 self.assertEqual(len(dialog._cards), len(self.characters))
-                self.assertEqual(dialog._nav.count(), 5)
+                self.assertEqual(dialog._nav.count(), 6)
                 dialog._nav.setCurrentRow(1)
                 self.assertEqual(dialog._pages.currentIndex(), 1)
                 dialog._nav.setCurrentRow(2)
@@ -853,7 +896,7 @@ class GuiSmokeTests(unittest.TestCase):
                     dialog,
                     "_ask_character_info",
                     return_value=CharacterImportInfo(
-                        name="小夏", subtitle="后排摸鱼冠军", posture="stand"
+                        name="星夏测试", subtitle="后排摸鱼冠军", posture="stand"
                     ),
                 ):
                     dialog._on_import_character()
@@ -861,7 +904,7 @@ class GuiSmokeTests(unittest.TestCase):
                 self.assertEqual(len(manager.characters), len(self.characters) + 1)
                 self.assertEqual(len(dialog._cards), len(manager.characters))
                 new_character = manager.characters[-1]
-                self.assertEqual(new_character.name, "小夏")
+                self.assertEqual(new_character.name, "星夏测试")
                 self.assertEqual(new_character.subtitle, "后排摸鱼冠军")
                 self.assertNotEqual(new_character.name, source.stem, "不能用文件名命名")
                 self.assertIsNotNone(manager.active_window)
@@ -963,7 +1006,7 @@ class GuiSmokeTests(unittest.TestCase):
             self.assertIsNotNone(custom)
             assert custom is not None
             self.assertTrue(manager.can_delete_character(custom.slug))
-            system = next(c for c in manager.characters if c.slug == "xiaoman")
+            system = next(c for c in manager.characters if c.is_system)
             self.assertFalse(manager.can_delete_character(system.slug))
             ok, message = manager.delete_character(system.slug)
             self.assertFalse(ok)
@@ -995,7 +1038,8 @@ class GuiSmokeTests(unittest.TestCase):
             assert custom is not None
             dialog = SettingsDialog(manager)
             try:
-                system_card = dialog._cards["xiaoman"]
+                system = next(c for c in manager.characters if c.is_system)
+                system_card = dialog._cards[system.slug]
                 system_buttons = system_card.findChildren(QToolButton)
                 system_delete = next(
                     b for b in system_buttons if b.objectName() == "deleteCharacterCard"
@@ -1064,9 +1108,12 @@ class GuiSmokeTests(unittest.TestCase):
                 self.assertNotIn("送它回宿舍", labels)
                 self.assertNotIn("退出桌角同学", labels)
                 submenus = {action.text(): action.menu() for action in menu.actions() if action.menu()}
-                self.assertIn("更换人物模型", submenus)
-                self.assertIn("➕ 召唤同学到桌面", submenus)
-                summon_menu = submenus["➕ 召唤同学到桌面"]
+                self.assertIn("🔄 更换模型", submenus)
+                self.assertIn("➕ 召唤到桌面", submenus)
+                summon_sub = {a.text(): a.menu() for a in submenus["➕ 召唤到桌面"].actions() if a.menu()}
+                self.assertIn("🧍 召唤人物", summon_sub)
+                self.assertIn("🐾 召唤动物", summon_sub)
+                summon_menu = summon_sub["🧍 召唤人物"]
                 summon_action = next(
                     action
                     for action in summon_menu.actions()
@@ -1081,10 +1128,13 @@ class GuiSmokeTests(unittest.TestCase):
             # The same submenu toggles: visible -> collapse, hidden -> show.
             toggle_menu = manager.build_context_menu(first)
             try:
-                toggle_submenu = next(
+                toggle_root = next(
                     action.menu()
                     for action in toggle_menu.actions()
-                    if action.text() == "➕ 召唤同学到桌面"
+                    if action.text() == "➕ 召唤到桌面"
+                )
+                toggle_submenu = next(
+                    a.menu() for a in toggle_root.actions() if a.text() == "🧍 召唤人物"
                 )
                 collapse_action = next(
                     action
@@ -1100,10 +1150,13 @@ class GuiSmokeTests(unittest.TestCase):
 
             restore_menu = manager.build_context_menu(first)
             try:
-                restore_submenu = next(
+                restore_root = next(
                     action.menu()
                     for action in restore_menu.actions()
-                    if action.text() == "➕ 召唤同学到桌面"
+                    if action.text() == "➕ 召唤到桌面"
+                )
+                restore_submenu = next(
+                    a.menu() for a in restore_root.actions() if a.text() == "🧍 召唤人物"
                 )
                 show_action = next(
                     action

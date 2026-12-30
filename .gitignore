@@ -46,3 +46,21 @@ godot_runtime/.godot/
 
 # Local JS build dependencies (bundled into petapp/web3d/dist/pet3d.bundle.js)
 petapp/web3d/node_modules/
+
+# Private / copyrighted third-party IP characters, private scripts & local personal files (NEVER push to GitHub!)
+private_characters/
+private_tools/
+.agents/
+concepts/
+DesktopPet_HANDOFF.md
+characters/elaina/
+characters/deepseek_whale/
+characters/luotianyi/
+characters/1/
+characters/2/
+characters/4/
+characters/5/
+characters/7/
+characters/22/
+characters/全/
+characters/panda/

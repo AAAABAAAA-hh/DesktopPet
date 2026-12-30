@@ -49,6 +49,7 @@ class CharacterImportDialog(QDialog):
         allow_keep_model: bool = False,
     ) -> None:
         super().__init__(parent)
+        preview_path: Path | None = Path(preview) if isinstance(preview, (str, Path)) else None
         preview_pixmap: QPixmap | None = (
             QPixmap(str(preview)) if isinstance(preview, (str, Path)) else preview
         )
@@ -91,7 +92,7 @@ class CharacterImportDialog(QDialog):
         title_label.setFont(font(16, QFont.Weight.Black))
         title_label.setStyleSheet("color:#1E2235;")
         subtitle = QLabel(
-            "本地 2D 立绘及 .vrm / .glb 均在本机离线处理；首次本地 AI 动漫化会下载开源 ONNX 权重，选择云端模式时才会上传原图至对应接口。"
+            "本地 2D 立绘、Live2D (.model3.json / .zip) 及 .vrm / .glb 均在本机离线处理；首次本地 AI 动漫化会下载开源 ONNX 权重，选择云端模式时才会上传原图至对应接口。"
         )
         subtitle.setObjectName("muted")
         subtitle.setFont(font(9))
@@ -144,26 +145,60 @@ class CharacterImportDialog(QDialog):
         style_label.setFont(font(9.5, QFont.Weight.DemiBold))
         self._recreate_combo = QComboBox()
         self._recreate_combo.setFont(font(9.5))
+        is_live2d_src = preview_path is not None and (
+            preview_path.name.lower().endswith(".model3.json")
+            or preview_path.suffix.lower() == ".zip"
+        )
+        is_direct_3d = preview_path is not None and preview_path.suffix.lower() in {".vrm", ".glb"}
+        if is_live2d_src:
+            self._preview.setText("L2D")
+            self._preview.setFont(font(16, QFont.Weight.Bold))
         if allow_keep_model:
             self._recreate_combo.addItem("🔒 保持当前模型不变（仅修改名称 / 头衔 / 姿态）", ("keep", False))
-        self._recreate_combo.addItem("🎨 本地 AI 二次元幻化 + 2.5D 立体（默认推荐 · 离线可动/眨眼/腮红）", ("local_anime25d", True))
-        self._recreate_combo.addItem("✨ 免费云端单图转真 3D 模型（混元 3D · 生成 .glb 立体角色）", ("free_hunyuan3d", False))
-        self._recreate_combo.addItem("🌟 原图直转 2.5D 立体（保留原画风 · 可动/眨眼/腮红）", ("anime25d", False))
-        self._recreate_combo.addItem("🧊 Tripo3D 云端单图生成 3D 模型（.glb，需填 Key）", ("tripo3d", False))
-        self._recreate_combo.addItem("☁️ 云端 AI 3D 全身重绘 + 2.5D 立体（上传原图，需填生图 Key）", ("cloud_anime", False))
-        self._recreate_combo.addItem("🖼️ 仅保留静态 2D 立绘（本地去背景，不立体化）", ("2d", False))
+        if is_live2d_src:
+            self._recreate_combo.addItem("🎭 Live2D 原生渲染（.model3.json 物理/表情/动作/口型）", ("live2d", False))
+        elif is_direct_3d:
+            self._recreate_combo.addItem("🧊 直接导入 3D 模型（VRM / GLB 原生渲染）", ("direct_3d", False))
+        else:
+            self._recreate_combo.addItem("✨ 智能 3D 建模（推荐 · AI 自动识别人物及猫/狗/狐/企鹅/兔/熊猫/熊/鸟）", ("auto_3d", False))
+            self._recreate_combo.addItem("🌟 2.5D 原图立绘（保留原图画风与长相 · 眨眼/张嘴/互动）", ("anime25d", False))
+            self._recreate_combo.addItem("☁️ 云端 AI 3D 建模（Tripo3D · 需填 Key，适合任意物体）", ("tripo3d", False))
         self._recreate_combo.setCurrentIndex(0)
+
+        detect_banner = ""
+        if is_live2d_src:
+            detect_banner = "🎭 已识别 Live2D Cubism 模型包（.model3.json / .zip），将直接打包并启用 Live2D 动态渲染。\n"
+        elif is_direct_3d:
+            detect_banner = "🧊 已识别 3D 模型文件，将直接导入并启用原生 3D 舞台渲染。\n"
+        elif preview_path is not None or (preview_pixmap is not None and not preview_pixmap.isNull()):
+            from .. import subject_classifier
+
+            preview_qimg = (
+                preview_pixmap.toImage()
+                if (preview_pixmap is not None and not preview_pixmap.isNull())
+                else None
+            )
+            cls_res = subject_classifier.classify_subject(
+                preview_qimg,
+                source_path=preview_path,
+                name=initial.name if initial is not None else "",
+            )
+            pct = int(round(cls_res.confidence * 100))
+            detect_banner = f"{cls_res.emoji} AI 已识别：{cls_res.label_zh}（置信度 {pct}%），将自动匹配专属 3D 模型。\n"
+
         form.addWidget(style_label, 3, 0)
         form.addWidget(self._recreate_combo, 3, 1)
         form_wrap.addLayout(form)
 
-        tip = QLabel(
-            "💡 提示：上传照片默认自动进行「本地 AI 二次元幻化 + 2.5D 立体」（支持眨眼、腮红、手臂与全身动作）；想把单图变成 360° 真 3D 网格可选「免费云端单图转真 3D 模型（混元 3D）」，完整 54 骨骼动捕推荐直接导入 .vrm。"
+        default_tip = (
+            detect_banner
+            + "💡 选择「✨ 智能 3D 建模」即可：离线视觉 AI 自动区分人物与常见萌宠并分别建模；想保留原图画风/真人长相可选「🌟 2.5D 原图立绘」。"
         )
-        tip.setObjectName("importTipBanner")
-        tip.setFont(font(8.8))
-        tip.setWordWrap(True)
-        form_wrap.addWidget(tip)
+        self._tip_label = QLabel(default_tip)
+        self._tip_label.setObjectName("importTipBanner")
+        self._tip_label.setFont(font(8.8))
+        self._tip_label.setWordWrap(True)
+        form_wrap.addWidget(self._tip_label)
         root.addWidget(form_card)
 
         if initial is not None:
@@ -230,7 +265,7 @@ class CharacterImportDialog(QDialog):
     def ask(
         cls,
         parent: QWidget | None,
-        preview: QPixmap | None = None,
+        preview: QPixmap | str | Path | None = None,
         *,
         initial: CharacterImportInfo | None = None,
         title: str = "导入新角色",

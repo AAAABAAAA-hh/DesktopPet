@@ -35,7 +35,7 @@ class RigTests(unittest.TestCase):
             self.assertEqual(pose.scale_y, 1.0, "拖拽不再改变立绘高度")
         self.assertGreater(max(angles), 3.0, "水平速度应该产生可见的惯性倾角")
         self.assertLess(min(angles), -3.0)
-        biggest_step = max(abs(b - a) for a, b in zip(angles, angles[1:]))
+        biggest_step = max(abs(b - a) for a, b in zip(angles, angles[1:], strict=False))
         self.assertLess(biggest_step, 2.5, "倾角必须由阻尼平滑过渡，而不是硬切")
 
     def test_suspended_bob_is_low_frequency(self) -> None:
@@ -55,7 +55,7 @@ class RigTests(unittest.TestCase):
                 samples.append(pose.bob)
             crossings = sum(
                 1
-                for a, b in zip(samples, samples[1:])
+                for a, b in zip(samples, samples[1:], strict=False)
                 if (a <= 0.0 < b) or (a >= 0.0 > b)
             )
             measured_hz = crossings / 2.0 / 3.0

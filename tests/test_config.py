@@ -132,7 +132,7 @@ class ConfigTests(unittest.TestCase):
     def test_mount_points_default_and_override(self) -> None:
         folder = self.make_temp_dir() / "sockets"
         folder.mkdir()
-        shutil.copyfile(ROOT / "characters" / "azhai" / "body.png", folder / "body.png")
+        shutil.copyfile(ROOT / "characters" / "xingmo" / "body.png", folder / "body.png")
         (folder / "config.json").write_text(
             json.dumps(
                 {
@@ -160,56 +160,44 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("torso", character.mount_points)
         self.assertNotIn("body", character.mount_points)
 
-    def test_elaina_witch_is_bundled(self) -> None:
+    def test_xingmo_original_is_bundled(self) -> None:
         characters = {c.slug: c for c in load_characters(ROOT / "characters")}
-        elaina = characters.get("elaina")
-        self.assertIsNotNone(elaina)
-        self.assertEqual(elaina.name, "伊蕾娜")
-        # The new art already includes the hat; an extra wardrobe hat would
-        # double it.  It is a single body layer plus an aligned head texture,
-        # not the old five-part ragdoll rig.
-        self.assertEqual(elaina.starting_accessories, ())
-        self.assertFalse(elaina.rig_enabled)
-        self.assertEqual(elaina.expression_path("normal").name, "head.png")
-        self.assertTrue(elaina.face_static)
-        self.assertFalse(elaina.has_costumes)
-        self.assertEqual(set(elaina.expressions), {"normal"})
-        self.assertFalse(
-            (elaina.folder / "heads").exists(),
-            "自动派生的 blink/angry/sleep 头部图层必须从磁盘删除",
-        )
-        self.assertEqual(elaina.layer_path("body").name, "body.png")
-        self.assertTrue((elaina.folder / "body_full.png").is_file())
-        self.assertAlmostEqual(elaina.motion.drag_tilt_max, 10.0)
-        self.assertLessEqual(elaina.motion.drag_bob_speed, 1.5)
-        self.assertEqual(elaina.motion.drag_panic_expression, "normal")
-        self.assertAlmostEqual(elaina.motion.fall_tilt, 10.0)
-        self.assertIn("head_top", elaina.mount_points)
-        self.assertNotIn("torso", elaina.mount_points)
-        self.assertAlmostEqual(elaina.mount_point("head_top").width, 0.75)
-        self.assertAlmostEqual(elaina.mount_point("mouth").x, elaina.mouth[0])
-        self.assertAlmostEqual(elaina.rage_threshold, 99.5)
-        self.assertTrue(elaina.is_system)
-        self.assertFalse(elaina.deletable)
+        xingmo = characters.get("xingmo")
+        self.assertIsNotNone(xingmo)
+        assert xingmo is not None
+        self.assertEqual(xingmo.name, "星沫")
+        self.assertEqual(xingmo.starting_accessories, ())
+        self.assertFalse(xingmo.rig_enabled)
+        self.assertFalse(xingmo.has_costumes)
+        self.assertTrue((xingmo.folder / "model.vrm").is_file())
+        self.assertEqual(xingmo.layer_path("body").name, "body.png")
+        self.assertIn("head_top", xingmo.mount_points)
+        self.assertNotIn("torso", xingmo.mount_points)
+        self.assertAlmostEqual(xingmo.mount_point("mouth").x, xingmo.mouth[0])
+        self.assertTrue(xingmo.is_system)
+        self.assertFalse(xingmo.deletable)
 
     def test_system_initial_characters_are_locked(self) -> None:
         from petapp.config import SYSTEM_CHARACTER_SLUGS, is_system_character
 
         self.assertEqual(
             set(SYSTEM_CHARACTER_SLUGS),
-            {"xiaoman", "laowang", "linlin", "elaina"},
+            {"xingmo", "yume_3d", "moli"},
         )
         characters = {c.slug: c for c in load_characters(ROOT / "characters")}
+        present_system = [slug for slug in SYSTEM_CHARACTER_SLUGS if slug in characters]
+        self.assertIn("xingmo", present_system)
         for slug in SYSTEM_CHARACTER_SLUGS:
+            self.assertTrue(is_system_character(slug))
+        for slug in present_system:
             self.assertTrue(characters[slug].is_system, slug)
             self.assertFalse(characters[slug].deletable, slug)
-            self.assertTrue(is_system_character(slug))
         self.assertFalse(is_system_character("azhai"))
 
     def test_motion_profile_comes_from_config(self) -> None:
         folder = self.make_temp_dir() / "motion_character"
         folder.mkdir()
-        shutil.copyfile(ROOT / "characters" / "azhai" / "body.png", folder / "body.png")
+        shutil.copyfile(ROOT / "characters" / "xingmo" / "body.png", folder / "body.png")
         (folder / "config.json").write_text(
             json.dumps(
                 {
@@ -272,7 +260,7 @@ class ConfigTests(unittest.TestCase):
     def test_single_canvas_body_only_character(self) -> None:
         folder = self.make_temp_dir() / "solo"
         folder.mkdir()
-        source = ROOT / "characters" / "azhai" / "body.png"
+        source = ROOT / "characters" / "xingmo" / "body.png"
         shutil.copyfile(source, folder / "body.png")
         (folder / "config.json").write_text(
             json.dumps(
@@ -305,7 +293,7 @@ class ConfigTests(unittest.TestCase):
         folder = self.make_temp_dir() / "poses"
         folder.mkdir()
         body = folder / "body.png"
-        shutil.copyfile(ROOT / "characters" / "azhai" / "body.png", body)
+        shutil.copyfile(ROOT / "characters" / "xingmo" / "body.png", body)
         (folder / "config.json").write_text(
             json.dumps({"name": "姿态测试", "slug": "pose_test"}, ensure_ascii=False),
             encoding="utf-8",
@@ -341,8 +329,8 @@ class ConfigTests(unittest.TestCase):
     def test_pose_config_can_point_at_existing_files(self) -> None:
         folder = self.make_temp_dir() / "poses_config"
         folder.mkdir()
-        shutil.copyfile(ROOT / "characters" / "azhai" / "body.png", folder / "body.png")
-        shutil.copyfile(ROOT / "characters" / "azhai" / "body.png", folder / "seated.png")
+        shutil.copyfile(ROOT / "characters" / "xingmo" / "body.png", folder / "body.png")
+        shutil.copyfile(ROOT / "characters" / "xingmo" / "body.png", folder / "seated.png")
         (folder / "config.json").write_text(
             json.dumps(
                 {
@@ -363,7 +351,7 @@ class ConfigTests(unittest.TestCase):
         folder = self.make_temp_dir() / "broken"
         folder.mkdir()
         (folder / "config.json").write_text("{not-json", encoding="utf-8")
-        with self.assertRaises(Exception):
+        with self.assertRaises(ValueError):
             load_character(folder)
 
 

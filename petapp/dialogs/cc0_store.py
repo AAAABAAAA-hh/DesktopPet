@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .. import cloud_ai, net, paths
+from .. import animal_catalog, cloud_ai, net, paths
 from ..theme import font
 from .task_runner import TaskManager
 
@@ -160,13 +160,18 @@ class CC0ModelStoreDialog(QDialog):
         parent: QWidget | None = None,
         *,
         thumb_cache_dir: Path | None = None,
+        initial_source: str = "curated",
     ) -> None:
         super().__init__(parent)
         self._curated: list[dict[str, str]] = [dict(x) for x in cloud_ai.CC0_VRM_CATALOG]
+        self._animals: list[dict[str, str]] = animal_catalog.list_cc0_animal_store_entries()
         self._online: list[dict[str, str]] = []
+        self._mint_chars: list[dict[str, str]] = []
         self._online_loaded = False
         self._online_attempted = False
         self._online_fetching = False
+        self._mint_chars_loaded = False
+        self._mint_chars_fetching = False
         self._filtered: list[dict[str, str]] = list(self._curated)
         self._page = 0
         self._preview_dir = paths.ASSETS_DIR / "cc0_previews"
@@ -175,9 +180,9 @@ class CC0ModelStoreDialog(QDialog):
         self._tasks = TaskManager()
         self._active_thumb_worker: _ThumbWorker | None = None
 
-        self.setWindowTitle("桌面宠物 · 开源免费 CC0 3D 模型库（支持联网浏览 300+）")
+        self.setWindowTitle("桌面宠物 · 在线免费 CC0 3D 模型库（免版权直搜直添）")
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
-        self.setMinimumSize(820, 600)
+        self.setMinimumSize(860, 620)
         self.setStyleSheet("QLabel { background: transparent; }")
 
         root = QVBoxLayout(self)
@@ -185,12 +190,12 @@ class CC0ModelStoreDialog(QDialog):
         root.setSpacing(10)
 
         top_row = QHBoxLayout()
-        title = QLabel("🌐 开源免费 CC0 3D 模型库")
-        title.setFont(font(15, QFont.Weight.Black))
+        title = QLabel("🌐 在线搜索免费 CC0 3D 模型（免版权 · 一键直添）")
+        title.setFont(font(14.5, QFont.Weight.Black))
         title.setStyleSheet("color:#1E2235;")
         top_row.addWidget(title)
         top_row.addStretch(1)
-        self._load_online_btn = QPushButton("🌐 联网加载全部 300+ 开源模型")
+        self._load_online_btn = QPushButton("🌐 联网加载全部 300+ VRM")
         self._load_online_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._load_online_btn.clicked.connect(self._on_fetch_online)
         top_row.addWidget(self._load_online_btn)
@@ -199,19 +204,21 @@ class CC0ModelStoreDialog(QDialog):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self._source_combo = QComboBox()
-        self._source_combo.addItem(f"精选二次元（{len(self._curated)} 个）", "curated")
-        self._source_combo.addItem("全部开源（含联网 300+）", "all")
+        self._source_combo.addItem(f"✨ 精选二次元 VRM（{len(self._curated)} 个）", "curated")
+        self._source_combo.addItem("🌐 全部开源 VRM 人物（含联网 300+）", "all")
+        self._source_combo.addItem(f"🐾 3D 动物/海洋/恐龙（{len(self._animals)} 个 CC0）", "animals")
+        self._source_combo.addItem("🎭 联网 1,550+ CC0 3D 角色", "mint_chars")
         self._source_combo.setFont(font(9.2))
         self._source_combo.currentIndexChanged.connect(self._apply_filter)
         bar.addWidget(self._source_combo)
 
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("搜索角色名或风格关键词（如 girl / cat / knight / witch / 哥特）…")
+        self._search_edit.setPlaceholderText("中英文直搜：柯基 / 水豚 / 企鹅 / 海豚 / 霸王龙 / 猫头鹰 / 少女 / 骑士…")
         self._search_edit.setFont(font(9.5))
         self._search_edit.textChanged.connect(self._apply_filter)
         bar.addWidget(self._search_edit, 1)
 
-        self._net_status = QLabel("仅按需下载，本地零占用")
+        self._net_status = QLabel("严格限定 CC0 开源免版权 · 按需拉取")
         self._net_status.setObjectName("muted")
         self._net_status.setFont(font(8.8))
         bar.addWidget(self._net_status)
@@ -293,7 +300,7 @@ class CC0ModelStoreDialog(QDialog):
         buttons.addStretch(1)
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
-        self._ok_btn = QPushButton("下载并添加到桌面")
+        self._ok_btn = QPushButton("✨ 一键添加到桌面（免手动下载）")
         self._ok_btn.setObjectName("primary")
         self._ok_btn.setDefault(True)
         self._ok_btn.clicked.connect(self._submit)
@@ -305,7 +312,12 @@ class CC0ModelStoreDialog(QDialog):
         self._name_edit.textChanged.connect(
             lambda text: self._ok_btn.setEnabled(bool(text.strip()) and self._current_entry() is not None)
         )
-        self._render_page()
+        init_idx = self._source_combo.findData(initial_source)
+        if init_idx >= 0:
+            self._source_combo.blockSignals(True)
+            self._source_combo.setCurrentIndex(init_idx)
+            self._source_combo.blockSignals(False)
+        self._apply_filter()
 
     def _current_page_items(self) -> list[dict[str, str]]:
         start = self._page * self.PAGE_SIZE
@@ -342,16 +354,29 @@ class CC0ModelStoreDialog(QDialog):
         if src == "all" and not self._online_loaded and not self._online_attempted and not self._online_fetching:
             self._on_fetch_online()
             return
-        pool = (self._curated + self._online) if src == "all" else self._curated
+        if src == "mint_chars" and not self._mint_chars_loaded and not self._mint_chars_fetching:
+            self._on_fetch_mint_chars()
+            return
+        if src == "animals":
+            pool = self._animals
+        elif src == "mint_chars":
+            pool = self._mint_chars
+        elif src == "all":
+            pool = self._curated + self._online
+        else:
+            pool = self._curated
         q = self._search_edit.text().strip().lower()
         if q:
-            self._filtered = [
-                it
-                for it in pool
-                if q in it.get("name", "").lower()
-                or q in it.get("style", "").lower()
-                or q in it.get("subtitle", "").lower()
-            ]
+            terms = animal_catalog.expand_bilingual_query(q)
+            matched: list[dict[str, str]] = []
+            for it in pool:
+                hay = (
+                    f"{it.get('name', '')} {it.get('style', '')} "
+                    f"{it.get('subtitle', '')} {it.get('search_tags', '')}"
+                ).lower()
+                if q in hay or any(tok in hay for tok in terms):
+                    matched.append(it)
+            self._filtered = matched
         else:
             self._filtered = list(pool)
         self._page = 0
@@ -452,11 +477,35 @@ class CC0ModelStoreDialog(QDialog):
                 else:
                     self._net_status.setText("在线目录暂无新增条目（显示本地精选）")
                 self._source_combo.blockSignals(True)
-                self._source_combo.setCurrentIndex(1)
+                all_idx = self._source_combo.findData("all")
+                if all_idx >= 0:
+                    self._source_combo.setCurrentIndex(all_idx)
                 self._source_combo.blockSignals(False)
                 self._apply_filter()
             else:
                 self._net_status.setText("联网失败（可继续用本地精选或点右上角重试）")
+                QMessageBox.warning(self, "联网加载失败", err)
+
+        self._tasks.run(_work, on_done=_on_done)
+
+    def _on_fetch_mint_chars(self) -> None:
+        if self._mint_chars_fetching:
+            return
+        self._mint_chars_fetching = True
+        self._net_status.setText("正在联网加载 1,550+ CC0 3D 角色目录…")
+
+        def _work(_progress, _is_cancelled) -> list[dict[str, str]]:
+            return animal_catalog.fetch_online_cc0_characters_catalog()
+
+        def _on_done(ok: bool, items: object, err: str) -> None:
+            self._mint_chars_fetching = False
+            if ok and isinstance(items, list):
+                self._mint_chars = items
+                self._mint_chars_loaded = True
+                self._net_status.setText(f"已加载 {len(items)} 个 CC0 免版权 3D 角色")
+                self._apply_filter()
+            else:
+                self._net_status.setText("加载在线角色目录失败（可切换其他分类或重试）")
                 QMessageBox.warning(self, "联网加载失败", err)
 
         self._tasks.run(_work, on_done=_on_done)
@@ -503,10 +552,21 @@ class CC0ModelStoreDialog(QDialog):
             return
         self.accept()
 
-    def selected_choice(self) -> tuple[str, str, str, str] | None:
+    def selected_entry(self) -> dict[str, str] | None:
+        """Return full metadata of the selected CC0 model (VRM or GLB) with user edits."""
+
         entry = self._current_entry()
         if entry is None:
             return None
-        name = self._name_edit.text().strip() or entry["name"]
-        subtitle = self._sub_edit.text().strip() or entry["subtitle"]
-        return entry["id"], entry["url"], name, subtitle
+        out = dict(entry)
+        out["name"] = self._name_edit.text().strip() or entry["name"]
+        out["subtitle"] = self._sub_edit.text().strip() or entry["subtitle"]
+        out.setdefault("format", "vrm")
+        out.setdefault("category", "human")
+        return out
+
+    def selected_choice(self) -> tuple[str, str, str, str] | None:
+        entry = self.selected_entry()
+        if entry is None:
+            return None
+        return entry["id"], entry["url"], entry["name"], entry["subtitle"]

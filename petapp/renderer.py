@@ -61,6 +61,10 @@ class PetRenderer(Protocol):
 
     def set_face_rig(self, face_rig: dict[str, Any] | None) -> None: ...
 
+    def set_outfit(
+        self, outfit_payload: dict[str, Any] | None, *, animate: bool = False
+    ) -> None: ...
+
     def asset_url(self, path: Path) -> str: ...
 
     def paint_2d(self, painter: QPainter, window: "PetWindow", now: float) -> None: ...
@@ -100,6 +104,11 @@ class Qt2DRenderer:
         return
 
     def set_face_rig(self, face_rig: dict[str, Any] | None) -> None:
+        return
+
+    def set_outfit(
+        self, outfit_payload: dict[str, Any] | None, *, animate: bool = False
+    ) -> None:
         return
 
     def asset_url(self, path: Path) -> str:
@@ -156,6 +165,12 @@ class Web3DRenderer:
     def set_face_rig(self, face_rig: dict[str, Any] | None) -> None:
         if self._view is not None:
             self._view.set_face_rig(face_rig)
+
+    def set_outfit(
+        self, outfit_payload: dict[str, Any] | None, *, animate: bool = False
+    ) -> None:
+        if self._view is not None:
+            self._view.set_outfit(outfit_payload, animate=animate)
 
     def asset_url(self, path: Path) -> str:
         if self._view is None:

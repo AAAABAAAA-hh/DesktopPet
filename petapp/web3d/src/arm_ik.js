@@ -191,15 +191,46 @@ export function applyFeedingIK(
 
   computeCharacterBasis(vrm, modelRoot, _fwd, _charLeft, _charRight);
 
-  // Exact mouth world position (slightly below head bone center, forward toward viewer)
-  _mouthW.copy(_headW).addScaledVector(_fwd, 0.145);
-  _mouthW.y -= 0.055;
+  // Measure actual short-limb / big-head Chibi proportions so feeding NEVER clips hand/food into cheeks!
+  // Standard 4.5-6.5 head VRMs have armSpan >= 0.38m and eyeHeightAboveHead <= 0.12m (100% untouched path!).
+  rUpper.getWorldPosition(_pA);
+  rLower.getWorldPosition(_pB);
+  rHand.getWorldPosition(_pC);
+  const armReach = _pA.distanceTo(_pB) + _pB.distanceTo(_pC);
+  const lEye = hum.getNormalizedBoneNode('leftEye');
+  const rEye = hum.getNormalizedBoneNode('rightEye');
+  let eyeAboveHead = 0.06;
+  let eyeFwd = 0.08;
+  if (lEye && rEye) {
+    lEye.getWorldPosition(_tmpA);
+    rEye.getWorldPosition(_tmpB);
+    _tmpA.add(_tmpB).multiplyScalar(0.5).sub(_headW);
+    eyeAboveHead = _tmpA.y;
+    eyeFwd = _tmpA.dot(_fwd);
+  }
+  const isChibiShortLimb = armReach < 0.34 || eyeAboveHead > 0.13;
 
-  // Natural anatomical elbow pole vectors (outward & downward so elbows never clip chest)
-  _rPole.copy(_chestW).addScaledVector(_charRight, 0.45).addScaledVector(_fwd, -0.08);
-  _rPole.y -= 0.25;
-  _lPole.copy(_chestW).addScaledVector(_charLeft, 0.45).addScaledVector(_fwd, -0.08);
-  _lPole.y -= 0.25;
+  if (isChibiShortLimb) {
+    // Place feeding target cleanly IN FRONT of the Chibi's cheeks/mouth with generous forward clearance!
+    const mouthFwd = Math.max(0.26, eyeFwd + 0.16);
+    _mouthW.copy(_headW).addScaledVector(_fwd, mouthFwd);
+    _mouthW.y += Math.max(0.035, eyeAboveHead * 0.42);
+    // Outward-forward elbow poles keep plush chibi sleeves clear of torso & cheeks
+    _rPole.copy(_chestW).addScaledVector(_charRight, 0.42).addScaledVector(_fwd, 0.06);
+    _rPole.y -= 0.18;
+    _lPole.copy(_chestW).addScaledVector(_charLeft, 0.42).addScaledVector(_fwd, 0.06);
+    _lPole.y -= 0.18;
+  } else {
+    // Exact mouth world position (slightly below head bone center, forward toward viewer)
+    _mouthW.copy(_headW).addScaledVector(_fwd, 0.145);
+    _mouthW.y -= 0.055;
+
+    // Natural anatomical elbow pole vectors (outward & downward so elbows never clip chest)
+    _rPole.copy(_chestW).addScaledVector(_charRight, 0.45).addScaledVector(_fwd, -0.08);
+    _rPole.y -= 0.25;
+    _lPole.copy(_chestW).addScaledVector(_charLeft, 0.45).addScaledVector(_fwd, -0.08);
+    _lPole.y -= 0.25;
+  }
 
   const p = clamp(eatProgress, 0, 1);
   const kind = String(foodId || '').toLowerCase();

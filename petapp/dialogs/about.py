@@ -2,14 +2,52 @@
 
 from __future__ import annotations
 
+import re
+import webbrowser
 from typing import Callable
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont, QPixmap
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
-from .. import __version__
+from .. import __version__, net
 from ..theme import MUTED, PAPER, font
+from .task_runner import TaskManager
+
+RELEASE_API_URL = "https://api.github.com/repos/AAAABAAAA-hh/DesktopPet/releases/latest"
+RELEASE_PAGE_URL = "https://github.com/AAAABAAAA-hh/DesktopPet/releases/latest"
+
+
+def parse_version_tuple(raw: str) -> tuple[int, ...]:
+    """Extract numeric semver components from strings like ``v3.2.0``."""
+
+    parts = [int(x) for x in re.findall(r"\d+", str(raw or ""))]
+    return tuple(parts) if parts else (0,)
+
+
+def check_latest_release(current_version: str = __version__, timeout: float = 8.0) -> tuple[bool, str, str]:
+    """Query GitHub Releases API once on user request.
+
+    Returns ``(has_update, message, release_url)``.
+    """
+
+    try:
+        data = net.fetch_json(
+            RELEASE_API_URL,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": f"Deskling/{current_version}"},
+            timeout=timeout,
+        )
+        if not isinstance(data, dict):
+            return False, "未能解析版本信息，请稍后重试。", RELEASE_PAGE_URL
+        tag = str(data.get("tag_name") or "").strip()
+        url = str(data.get("html_url") or RELEASE_PAGE_URL).strip() or RELEASE_PAGE_URL
+        if not tag:
+            return False, f"当前已是 v{current_version}。", url
+        if parse_version_tuple(tag) > parse_version_tuple(current_version):
+            return True, f"发现新版本 {tag}（当前 v{current_version}）！是否打开下载页？", url
+        return False, f"当前 v{current_version} 已是最新版本（最新 {tag}）。", url
+    except Exception as exc:
+        return False, f"检查更新失败：{str(exc)[:80]}", RELEASE_PAGE_URL
 
 ABOUT_HTML = """
 <div style="color:#3B3340">
@@ -58,6 +96,7 @@ class AboutDialog(QDialog):
             f"QLabel {{ background: transparent; }}"
         )
         self._open_folder = open_folder_callback
+        self._tasks = TaskManager()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 22)
@@ -96,10 +135,14 @@ class AboutDialog(QDialog):
         buttons = QHBoxLayout()
         folder_button = QPushButton("打开角色素材文件夹")
         folder_button.clicked.connect(self._on_open_folder)
+        self._update_btn = QPushButton("🔄 检查新版本")
+        self._update_btn.setToolTip("仅在点击时查询一次 GitHub Releases 最新版本，不会后台静默联网。")
+        self._update_btn.clicked.connect(self._on_check_update)
         close_button = QPushButton("知道了")
         close_button.setObjectName("primary")
         close_button.clicked.connect(self.accept)
         buttons.addWidget(folder_button)
+        buttons.addWidget(self._update_btn)
         buttons.addStretch(1)
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
@@ -121,3 +164,35 @@ class AboutDialog(QDialog):
         if self._open_folder is not None:
             self._open_folder()
         self.accept()
+
+    def _on_check_update(self) -> None:
+        self._update_btn.setEnabled(False)
+        self._update_btn.setText("正在检查…")
+
+        def _work(_progress, _cancelled) -> tuple[bool, str, str]:
+            return check_latest_release(__version__)
+
+        def _done(ok: bool, result: object, err: str) -> None:
+            self._update_btn.setEnabled(True)
+            self._update_btn.setText("🔄 检查新版本")
+            if ok and isinstance(result, tuple) and len(result) == 3:
+                has_update, msg, url = result
+                if has_update:
+                    ans = QMessageBox.question(
+                        self,
+                        "发现新版本",
+                        msg,
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    )
+                    if ans == QMessageBox.StandardButton.Yes:
+                        webbrowser.open(url)
+                else:
+                    QMessageBox.information(self, "检查更新", msg)
+            else:
+                QMessageBox.information(self, "检查更新", f"检查失败：{err}")
+
+        self._tasks.run(_work, on_done=_done)
+
+    def closeEvent(self, event) -> None:  # noqa: N802, ANN001
+        self._tasks.cancel_all(wait_ms=1000)
+        super().closeEvent(event)

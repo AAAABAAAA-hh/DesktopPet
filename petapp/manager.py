@@ -28,24 +28,40 @@ from .config import (
     is_system_character,
 )
 from .dialogs.chat_dialog import PetChatDialog
+from .dialogs.wardrobe_popup import WardrobePopup
 from .effects import MouseThief, RageOverlay, StickyNote
+from .hotkeys import GlobalHotkeyManager
 from .music_meter import SystemMusicMonitor
 from .paths import (
     BUNDLED_ANIMATIONS_DIR,
     CHARACTERS_DIR,
+    CHAT_MEMORY_FILE,
     DATA_DIR,
     ICON_FILE,
     PROFILE_BACKUP_FILE,
     PROFILE_FILE,
+    REMINDERS_FILE,
     SOUNDS_DIR,
+    TODOS_FILE,
     TTS_CACHE_DIR,
     USER_ANIMATIONS_DIR,
 )
-from .profile import CompanionProfile
+from .profile import (
+    AFFECTION_HIDDEN_ACTIONS,
+    CompanionProfile,
+    OutfitSpec,
+    accessory_by_id,
+    character_all_accessories,
+    character_outfits,
+    outfit_by_id,
+)
+from .reminders import ReminderItem, ReminderStore, TodoStore
 from .repository import CharacterRepository, posture_to_bust
+from .share_pack import export_character_pack, import_character_pack
 from .social import SocialCoordinator
+from .typing_meter import SystemTypingMonitor
 from .ui import AboutDialog, SettingsDialog
-from .watchers import ActivityWatcher
+from .watchers import ActivityWatcher, FullscreenWatcher
 from .window import MAX_SCALE, MIN_SCALE, PetWindow
 
 log = logging.getLogger(__name__)
@@ -72,6 +88,7 @@ class PetManager(QObject):
         *,
         characters_dir: Path = CHARACTERS_DIR,
         items_dir: Path | None = None,
+        profile_path: Path | None = None,
     ) -> None:
         super().__init__()
         self.app = app
@@ -99,6 +116,7 @@ class PetManager(QObject):
         self._icon_cache: dict[str, QIcon] = {}
         self._settings_dialog: SettingsDialog | None = None
         self._chat_dialog: PetChatDialog | None = None
+        self._wardrobe_popup: WardrobePopup | None = None
         self._tray: TrayProtocol | None = None
         self._notes: list[StickyNote] = []
         self._overlays: list[RageOverlay] = []
@@ -109,19 +127,45 @@ class PetManager(QObject):
         self._closed = False
         self._rng = random.Random()
 
-        # Cross-version unified companion progression profile (shared across installs/updates)
-        self.profile_path = PROFILE_FILE
-        self.profile_backup_path = PROFILE_BACKUP_FILE
-        self.profile = CompanionProfile.load_synced(
-            self.profile_path,
-            backup_path=self.profile_backup_path,
-            legacy_paths=(DATA_DIR / "profile.json",),
-        )
-        self.chat_service = CompanionChatService()
+        # Cross-version unified companion progression, chat memory, reminders & todos
+        if profile_path is not None:
+            self.profile_path = Path(profile_path)
+            self.profile_backup_path = self.profile_path.with_suffix(".backup.json")
+            self.profile = CompanionProfile.load_synced(
+                self.profile_path,
+                backup_path=self.profile_backup_path,
+            )
+        else:
+            self.profile_path = PROFILE_FILE
+            self.profile_backup_path = PROFILE_BACKUP_FILE
+            self.profile = CompanionProfile.load_synced(
+                self.profile_path,
+                backup_path=self.profile_backup_path,
+                legacy_paths=(DATA_DIR / "profile.json",),
+            )
+        self.chat_service = CompanionChatService(storage_path=CHAT_MEMORY_FILE)
+        self.reminders = ReminderStore(REMINDERS_FILE)
+        self.todos = TodoStore(TODOS_FILE)
+        self.last_command_feedback: str = ""
+        self._dnd_hidden_windows: list[PetWindow] = []
+        self._in_fullscreen_dnd = False
 
         self._mouse_thief = MouseThief(parent=self)
         self._watcher = ActivityWatcher(parent=self)
         self._watcher.activity_started.connect(self._on_activity)
+        self._fullscreen_watcher = FullscreenWatcher(
+            exclude_provider=self._own_window_hwnds,
+            parent=self,
+        )
+        self._fullscreen_watcher.fullscreen_changed.connect(self._on_fullscreen_changed)
+        self._hotkeys = GlobalHotkeyManager(
+            on_boss_key=self.toggle_visibility,
+            on_quick_chat=self.show_chat,
+        )
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.setInterval(2000)
+        self._reminder_timer.timeout.connect(self._tick_reminders)
+        self._reminder_timer.start()
         self._social = SocialCoordinator(rng=self._rng)
         self._social_timer = QTimer(self)
         self._social_timer.setInterval(1600)
@@ -134,9 +178,15 @@ class PetManager(QObject):
         self._music_sync_timer = QTimer(self)
         self._music_sync_timer.setInterval(70)
         self._music_sync_timer.timeout.connect(self._sync_music_to_windows)
+        self._typing_monitor = SystemTypingMonitor(parent=self)
+        self._typing_monitor.burst_typing.connect(self._on_typing_burst)
+        self._typing_sync_timer = QTimer(self)
+        self._typing_sync_timer.setInterval(75)
+        self._typing_sync_timer.timeout.connect(self._sync_typing_to_windows)
         self._companion_timer = QTimer(self)
         self._companion_timer.setInterval(60_000)
         self._companion_timer.timeout.connect(self._tick_companion_minute)
+        self._sync_hotkeys()
         self._sync_watcher()
 
     # ------------------------------------------------------------------
@@ -170,6 +220,64 @@ class PetManager(QObject):
             self._icon_cache[config.slug] = make_character_icon(config, 96)
         return self._icon_cache[config.slug]
 
+    def _own_window_hwnds(self) -> set[int]:
+        hwnds: set[int] = set()
+        for w in self._windows:
+            h = win32.pet_window_handle(w)
+            if h:
+                hwnds.add(h)
+        for dlg in (self._chat_dialog, self._settings_dialog, self._wardrobe_popup):
+            if dlg is not None:
+                try:
+                    h = int(dlg.winId())
+                    if h:
+                        hwnds.add(h)
+                except Exception:
+                    pass
+        return hwnds
+
+    def _sync_hotkeys(self) -> None:
+        if self._closed or not self.settings.global_hotkeys_enabled:
+            self._hotkeys.stop()
+        else:
+            self._hotkeys.start()
+
+    def _sync_render_quality(self) -> None:
+        count = max(1, len(self._windows))
+        mode = self.settings.render_quality
+        for w in self._windows:
+            w.set_render_quality(mode, count)
+
+    def _on_fullscreen_changed(self, is_fullscreen: bool) -> None:
+        if self._closed:
+            return
+        if is_fullscreen:
+            if self._in_fullscreen_dnd or not self.settings.fullscreen_dnd_enabled:
+                return
+            visible = [w for w in self._windows if w.isVisible()]
+            if not visible:
+                return
+            self._in_fullscreen_dnd = True
+            self._dnd_hidden_windows = visible
+            self.audio.stop()
+            for w in visible:
+                w.hide()
+            self._sync_watcher()
+            log.info("检测到全屏应用，已自动静默隐身 %d 位桌宠", len(visible))
+        else:
+            if not self._in_fullscreen_dnd:
+                return
+            self._in_fullscreen_dnd = False
+            to_restore = [w for w in self._dnd_hidden_windows if w in self._windows]
+            self._dnd_hidden_windows = []
+            for w in to_restore:
+                w.show()
+                w.raise_()
+            self._sync_watcher()
+            self._update_tray()
+            if to_restore:
+                log.info("已退出全屏，恢复显示 %d 位桌宠", len(to_restore))
+
     def _sync_watcher(self) -> None:
         """Pause background foreground-window polling and social timer when not needed."""
 
@@ -177,6 +285,17 @@ class PetManager(QObject):
             self._watcher.stop()
         else:
             self._watcher.start()
+
+        should_watch_fs = (
+            not self._closed
+            and self.settings.fullscreen_dnd_enabled
+            and (self.is_any_visible or self._in_fullscreen_dnd)
+        )
+        if should_watch_fs:
+            self._fullscreen_watcher.start()
+        else:
+            self._fullscreen_watcher.stop()
+
         visible_count = sum(1 for w in self._windows if w.isVisible())
         if self._closed or not self.settings.social_enabled or visible_count < 2:
             self._social_timer.stop()
@@ -193,6 +312,16 @@ class PetManager(QObject):
             if not self._music_sync_timer.isActive():
                 self._music_sync_timer.start()
 
+        if self._closed or not self.settings.typing_companion_enabled or visible_count < 1:
+            self._typing_monitor.stop()
+            self._typing_sync_timer.stop()
+            for w in self._windows:
+                w.set_typing_state(False, 0.0, 0.0)
+        else:
+            self._typing_monitor.start()
+            if not self._typing_sync_timer.isActive():
+                self._typing_sync_timer.start()
+
         if self._closed or visible_count < 1:
             self._companion_timer.stop()
         elif not self._companion_timer.isActive():
@@ -207,6 +336,36 @@ class PetManager(QObject):
                 w.set_music_state(active, energy, beat)
             else:
                 w.set_music_state(False, 0.0, 0.0)
+
+    def _sync_typing_to_windows(self) -> None:
+        if self._closed:
+            return
+        active, cadence, pulse = self._typing_monitor.state
+        for w in self._windows:
+            if w.isVisible():
+                w.set_typing_state(active, cadence, pulse)
+            else:
+                w.set_typing_state(False, 0.0, 0.0)
+
+    def _on_typing_burst(self) -> None:
+        if self._closed or not self.settings.typing_companion_enabled:
+            return
+        target = self.active_window
+        if target is None or not target.isVisible():
+            return
+        if target.mode in {"idle", "sit", "study"} and target._bubble is None:
+            target.say(
+                self._rng.choice(
+                    [
+                        "键盘都敲出火星子啦！专注状态超棒～",
+                        "手速飞起！我也在旁边同步帮你打节拍加油哦！",
+                        "哒哒哒哒～一起冲刺把这部分搞定！",
+                    ]
+                ),
+                priority=0,
+                duration=3.2,
+            )
+            target._spawn_sparkles(3)
 
     def _on_music_started(self) -> None:
         if self._closed or not self.settings.music_dance_enabled:
@@ -265,6 +424,181 @@ class PetManager(QObject):
             window.celebrate_level_up(leveled, prog.title, prog.badge)
         self.update_tooltip()
 
+    def _character_for_slug(self, slug: str) -> CharacterConfig | None:
+        for ch in self.characters:
+            if ch.slug == slug:
+                return ch
+        return None
+
+    def active_affection_accessories(self, slug: str) -> list[str]:
+        """Return currently equipped 3D accessories (universal + character-exclusive) for ``slug``."""
+
+        cfg = self._character_for_slug(slug)
+        catalog = character_all_accessories(cfg)
+        return self.profile.for_character(slug).active_accessories(catalog_map=catalog)
+
+    def active_outfit(self, slug: str) -> OutfitSpec:
+        """Return the active 3D outfit preset for ``slug``."""
+
+        cfg = self._character_for_slug(slug)
+        prog = self.profile.for_character(slug)
+        return outfit_by_id(cfg, prog.equipped_outfit)
+
+    def active_outfit_payload(self, slug: str) -> dict[str, Any]:
+        """Return the JSON-serializable outfit spec payload for the JS 3D outfit engine."""
+
+        return self.active_outfit(slug).to_payload()
+
+    def active_mesh_overrides(self, slug: str) -> dict[str, bool]:
+        """Return manual built-in mesh visibility overrides for ``slug``."""
+
+        return dict(self.profile.for_character(slug).mesh_toggles)
+
+    def default_mesh_visible(self, slug: str, mesh_id: str) -> bool:
+        """Compute default visibility of a toggleable built-in mesh under current outfit & accessories."""
+
+        spec = self.active_outfit(slug)
+        if any(pat.lower() == mesh_id.lower() for pat in spec.hide_meshes):
+            return False
+        if mesh_id.lower() == "lt5_crystalwings":
+            accs = set(self.active_affection_accessories(slug))
+            if accs & {"idol_wings", "angel_wings"}:
+                return False
+        return True
+
+    def effective_mesh_visible(self, slug: str, mesh_id: str) -> bool:
+        """Return current visible state (manual override if set, otherwise smart outfit+wing default)."""
+
+        toggles = self.profile.for_character(slug).mesh_toggles
+        if mesh_id in toggles:
+            return bool(toggles[mesh_id])
+        return self.default_mesh_visible(slug, mesh_id)
+
+    def toggle_character_mesh(
+        self, slug: str, mesh_id: str, *, visible: bool | None = None
+    ) -> tuple[bool, str]:
+        """Manually toggle a character's built-in mesh (e.g. silk shawl) and persist in profile."""
+
+        prog = self.profile.for_character(slug)
+        target = (not self.effective_mesh_visible(slug, mesh_id)) if visible is None else bool(visible)
+        if target == self.default_mesh_visible(slug, mesh_id):
+            prog.mesh_toggles.pop(mesh_id, None)
+        else:
+            prog.mesh_toggles[mesh_id] = target
+        self.save_profile()
+        win = self.window_for_slug(slug)
+        if win is not None:
+            win.update()
+        if (
+            self._wardrobe_popup is not None
+            and self._wardrobe_popup.isVisible()
+            and self._wardrobe_popup.slug == slug
+        ):
+            self._wardrobe_popup.sync_from_profile()
+        return True, ("已显示轻纱披帛" if target else "已收起轻纱披帛")
+
+    def set_character_outfit(
+        self, slug: str, outfit_id: str, *, animate: bool = True
+    ) -> tuple[bool, str]:
+        """Switch a character's 3D outfit immediately with a spin transformation motion."""
+
+        cfg = self._character_for_slug(slug)
+        spec = outfit_by_id(cfg, outfit_id)
+        prog = self.profile.for_character(slug)
+        prog.equipped_outfit = spec.id
+        # Reset shawl manual override on outfit switch so outfit-specific defaults (e.g. black dress hide) apply cleanly
+        prog.mesh_toggles.pop("LT5_CrystalWings", None)
+        self.save_profile()
+        msg = f"已换装：{spec.label}"
+        win = self.window_for_slug(slug)
+        if win is not None:
+            win.set_outfit(spec.to_payload(), animate=animate)
+            if animate:
+                win.perform_action("change_outfit", 2.5)
+                win._play_sfx("sparkle")
+                win.say(f"✨ 换上「{spec.label}」啦！快看看怎么样～", priority=1, duration=3.6, voice_kind="happy")
+            win.update()
+        if (
+            self._wardrobe_popup is not None
+            and self._wardrobe_popup.isVisible()
+            and self._wardrobe_popup.slug == slug
+        ):
+            self._wardrobe_popup.sync_from_profile()
+        return True, msg
+
+    def toggle_affection_accessory(
+        self, slug: str, acc_id: str, *, equipped: bool | None = None
+    ) -> tuple[bool, str]:
+        """Toggle or explicitly set a universal or exclusive 3D accessory and trigger its dress-up motion."""
+
+        cfg = self._character_for_slug(slug)
+        catalog = character_all_accessories(cfg)
+        prog = self.profile.for_character(slug)
+        was_on = acc_id in prog.active_accessories(catalog_map=catalog)
+        if equipped is None:
+            ok, msg = prog.toggle_accessory(acc_id, catalog_map=catalog)
+        else:
+            ok, msg = prog.set_accessory_equipped(acc_id, bool(equipped), catalog_map=catalog)
+        if ok:
+            if acc_id in {"idol_wings", "angel_wings"}:
+                prog.mesh_toggles.pop("LT5_CrystalWings", None)
+            self.save_profile()
+            now_on = acc_id in prog.active_accessories(catalog_map=catalog)
+            win = self.window_for_slug(slug)
+            if win is not None:
+                item = accessory_by_id(acc_id, cfg)
+                if now_on and not was_on and item is not None:
+                    slot_action_map = {
+                        "headwear": ("equip_headwear", 2.4),
+                        "eyewear": ("equip_eyewear", 2.2),
+                        "aura": ("equip_aura", 2.6),
+                        "back": ("equip_aura", 2.6),
+                        "neck": ("equip_headwear", 2.3),
+                    }
+                    equip_action, dur = slot_action_map.get(item.slot, ("equip_headwear", 2.4))
+                    win.perform_action(equip_action, dur)
+                    win._spawn_sparkles(7)
+                    win._play_sfx("sparkle")
+                    win.say(f"✨ {msg}，快看看好不好看～", priority=1, duration=3.4, voice_kind="happy")
+                else:
+                    win._spawn_sparkles(3)
+                    win._play_sfx("pop")
+                    win.say(msg, priority=1, duration=2.4, voice=False)
+                win.update()
+            if (
+                self._wardrobe_popup is not None
+                and self._wardrobe_popup.isVisible()
+                and self._wardrobe_popup.slug == slug
+            ):
+                self._wardrobe_popup.sync_from_profile()
+        return ok, msg
+
+    def set_motion_tuning(
+        self,
+        *,
+        head_track_gain: float | None = None,
+        spine_sway_gain: float | None = None,
+        wind_strength: float | None = None,
+    ) -> None:
+        """Update and persist real-time head tracking, spine sway, and hair wind multipliers."""
+
+        if head_track_gain is not None:
+            self.settings.head_track_gain = max(0.0, min(2.0, round(float(head_track_gain), 2)))
+        if spine_sway_gain is not None:
+            self.settings.spine_sway_gain = max(0.0, min(2.0, round(float(spine_sway_gain), 2)))
+        if wind_strength is not None:
+            self.settings.wind_strength = max(0.0, min(2.5, round(float(wind_strength), 2)))
+        self.save_settings()
+
+    def reload_live2d_windows(self) -> None:
+        """Reload any active Live2D windows (e.g. right after installing Cubism Core)."""
+
+        from . import live2d
+
+        for w in self._windows:
+            if w._web3d is not None and live2d.discover_live2d_model(w.config.folder) is not None:
+                w._web3d.set_character_dir(w.config.folder)
+
     def export_profile(self, dest_path: Path) -> None:
         self.profile.save(Path(dest_path))
 
@@ -302,6 +636,41 @@ class PetManager(QObject):
         if self._chat_dialog is dlg:
             self._chat_dialog = None
 
+    def open_wardrobe_popup(self, window: PetWindow | None = None) -> WardrobePopup | None:
+        """Open a compact non-modal wardrobe beside the pet for continuous dress-up."""
+
+        if self._closed:
+            return None
+        target = window or self.active_window
+        if target is None or not target.isVisible():
+            return None
+        if self._wardrobe_popup is not None:
+            try:
+                if self._wardrobe_popup.pet_window is target and self._wardrobe_popup.isVisible():
+                    self._wardrobe_popup.sync_from_profile()
+                    self._wardrobe_popup.position_near_pet()
+                    self._wardrobe_popup.raise_()
+                    self._wardrobe_popup.activateWindow()
+                    return self._wardrobe_popup
+                self._wardrobe_popup.close()
+                self._wardrobe_popup.deleteLater()
+            except RuntimeError:
+                pass
+            self._wardrobe_popup = None
+
+        popup = WardrobePopup(self, target)
+        popup.closed.connect(lambda p=popup: self._wardrobe_closed(p))
+        self._wardrobe_popup = popup
+        popup.position_near_pet()
+        popup.show()
+        popup.raise_()
+        popup.activateWindow()
+        return popup
+
+    def _wardrobe_closed(self, popup: WardrobePopup) -> None:
+        if self._wardrobe_popup is popup:
+            self._wardrobe_popup = None
+
     def foreground_activity_hint(self) -> str:
         """Return a concise human-readable hint of the user's current foreground activity."""
 
@@ -314,9 +683,74 @@ class PetManager(QObject):
             return "正在看视频或玩游戏放松"
         return ""
 
+    def _tick_reminders(self) -> None:
+        if self._closed or self._in_fullscreen_dnd:
+            return
+        due, _stale = self.reminders.pop_due()
+        for item in due:
+            self._fire_reminder_item(item)
+
+    def _fire_reminder_item(self, item: ReminderItem) -> None:
+        target = self.window_for_slug(item.slug) if item.slug else None
+        if target is None:
+            target = self.active_window
+        if target is None:
+            return
+        try:
+            if not target.isVisible():
+                target.show()
+            target.raise_()
+            target.perform_action("wave", 2.6)
+            target._spawn_confetti(18)
+            target._play_sfx("sparkle")
+            target.say(f"⏰ 定时提醒：{item.label}", priority=2, duration=6.5, voice_kind="happy")
+        except RuntimeError:
+            pass
+
+    def add_todo(self, text: str, *, window: PetWindow | None = None) -> bool:
+        item = self.todos.add(text)
+        if item is None:
+            return False
+        target = window or self.active_window
+        if target is not None and target.isVisible():
+            target.say(f"📝 已记下待办：{item.text}", priority=1, duration=3.0)
+        return True
+
+    def toggle_todo(self, item_id: str, done: bool, *, window: PetWindow | None = None) -> bool:
+        item = self.todos.set_done(item_id, done)
+        if item is None:
+            return False
+        if done:
+            target = window or self.active_window
+            if target is not None and target.isVisible():
+                target.perform_action("jump", 2.2)
+                target._spawn_confetti(24)
+                target._play_sfx("sparkle")
+                target.say(f"🎉 太棒啦！搞定「{item.text}」！", priority=2, duration=4.2, voice_kind="happy")
+                self.record_companion_interaction(target, "todo_done", xp=6)
+        return True
+
+    def wake_from_second_launch(self) -> None:
+        """Bring running pets straight to the foreground when user double-clicks Deskling again."""
+
+        if self._closed:
+            return
+        self._in_fullscreen_dnd = False
+        self._dnd_hidden_windows = []
+        if not self._windows:
+            self.start()
+            return
+        self.show_all()
+        active = self.active_window
+        if active is not None:
+            self.activate(active)
+            active.perform_action("wave", 2.2)
+            active.say("我在这儿呢，已经帮你把大家叫回桌面啦～", priority=2, duration=3.5)
+
     def execute_chat_command(self, window: PetWindow, cmd: ChatCommand) -> bool:
         """Execute an actionable natural-language command issued via the chat box."""
 
+        self.last_command_feedback = ""
         if self._closed or cmd is None:
             return False
         kind = cmd.kind
@@ -332,30 +766,79 @@ class PetManager(QObject):
         if kind == "wake":
             window.wake_up(by_user=True)
             return True
+        if kind == "memory_add" and cmd.target:
+            self.chat_service.add_memory_fact(cmd.target)
+            self.last_command_feedback = f"🧠 已写入长期记忆：「{cmd.target}」"
+            return True
+        if kind == "outfit":
+            outfits = character_outfits(window.config)
+            if not outfits:
+                return False
+            cur = self.active_outfit(window.config.slug)
+            chosen_outfit = None
+            kw = cmd.target.strip().lower()
+            if kw:
+                for o in outfits:
+                    if kw == o.id.lower() or kw in o.label.lower() or kw in o.description.lower():
+                        chosen_outfit = o
+                        break
+            if chosen_outfit is None:
+                # Cycle cleanly to the next outfit when user says "换套衣服"!
+                ids = [o.id for o in outfits]
+                next_idx = (ids.index(cur.id) + 1) % len(outfits) if cur.id in ids else 0
+                chosen_outfit = outfits[next_idx]
+            ok, msg = self.set_character_outfit(window.config.slug, chosen_outfit.id, animate=True)
+            self.last_command_feedback = f"👗 {msg}"
+            return ok
+        if kind == "accessory" and cmd.target:
+            catalog = character_all_accessories(window.config)
+            kw = cmd.target.strip().lower()
+            chosen_acc = catalog.get(kw)
+            if chosen_acc is None:
+                for acc in catalog.values():
+                    if kw in acc.id.lower() or kw in acc.label.lower():
+                        chosen_acc = acc
+                        break
+            if chosen_acc is None:
+                self.last_command_feedback = f"当前角色没有找到名为「{cmd.target}」的 3D 饰品。"
+                return False
+            ok, msg = self.toggle_affection_accessory(
+                window.config.slug, chosen_acc.id, equipped=(cmd.value >= 0.5)
+            )
+            self.last_command_feedback = f"🎀 {msg}"
+            return ok
         if kind == "action" and cmd.target:
-            window.perform_action(cmd.target, 2.8)
+            window.perform_action(cmd.target, 3.2)
             return True
         if kind == "remind":
-            delay_ms = int(max(5.0, min(14400.0, float(cmd.value or 60.0))) * 1000)
+            delay_secs = max(5.0, min(14400.0, float(cmd.value or 60.0)))
             label = cmd.target or "时间到啦！"
-            win_ref = weakref.ref(window)
-
-            def _fire_reminder() -> None:
-                w = win_ref()
-                if w is None or self._closed:
-                    return
-                try:
-                    if not w.isVisible():
-                        w.show()
-                    w.raise_()
-                    w.perform_action("wave", 2.6)
-                    w._spawn_confetti(18)
-                    w._play_sfx("sparkle")
-                    w.say(f"⏰ 定时提醒：{label}", priority=2, duration=6.5, voice_kind="happy")
-                except RuntimeError:
-                    pass
-
-            self._schedule(delay_ms, _fire_reminder)
+            self.reminders.add(label, delay_secs, slug=window.config.slug)
+            return True
+        if kind == "remind_list":
+            items = self.reminders.list_items()
+            if not items:
+                self.last_command_feedback = "目前没有待触发的定时提醒。"
+            else:
+                lines = []
+                for it in items[:6]:
+                    rem = max(0, int(round(it.remaining_seconds())))
+                    mins, secs = divmod(rem, 60)
+                    when = f"{mins}分{secs:02d}秒后" if mins else f"{secs}秒后"
+                    lines.append(f"{when}：{it.label}")
+                self.last_command_feedback = "当前提醒：" + " ｜ ".join(lines)
+            return True
+        if kind == "todo_add" and cmd.target:
+            self.todos.add(cmd.target)
+            self.last_command_feedback = f"已加入桌面待办：「{cmd.target}」（点击上方「📝 待办」可勾选完成）"
+            return True
+        if kind == "todo_list":
+            pending = self.todos.pending_items()
+            if not pending:
+                self.last_command_feedback = "待办清单空空如也，全部完成啦！"
+            else:
+                preview = "、".join(it.text for it in pending[:5])
+                self.last_command_feedback = f"还有 {len(pending)} 条未完成待办：{preview}"
             return True
         if kind == "summon" and cmd.target:
             kw = cmd.target.lower()
@@ -413,9 +896,14 @@ class PetManager(QObject):
             return
         self._closed = True
         self._watcher.stop()
+        self._fullscreen_watcher.stop()
+        self._hotkeys.stop()
+        self._reminder_timer.stop()
         self._social_timer.stop()
         self._music_monitor.stop()
         self._music_sync_timer.stop()
+        self._typing_monitor.stop()
+        self._typing_sync_timer.stop()
         self._companion_timer.stop()
         self._mouse_thief.stop()
         self._clear_mischief()
@@ -425,6 +913,12 @@ class PetManager(QObject):
             except Exception:
                 pass
             self._chat_dialog = None
+        if self._wardrobe_popup is not None:
+            try:
+                self._wardrobe_popup.close()
+            except Exception:
+                pass
+            self._wardrobe_popup = None
         if self._settings_dialog is not None:
             try:
                 self._settings_dialog.close()
@@ -520,6 +1014,7 @@ class PetManager(QObject):
         if first_ever:
             self.settings.first_run = False
             self.save_settings()
+        self._sync_render_quality()
         self._sync_watcher()
         self._update_tray()
         return window
@@ -563,6 +1058,7 @@ class PetManager(QObject):
             window.deleteLater()
         if self._active is window:
             self._active = self._windows[0] if self._windows else None
+        self._sync_render_quality()
         self._sync_watcher()
         self._update_tray()
 
@@ -572,6 +1068,7 @@ class PetManager(QObject):
         self._windows.remove(window)
         if self._active is window:
             self._active = self._windows[0] if self._windows else None
+        self._sync_render_quality()
         window.dispose()
         self._sync_watcher()
         self._update_tray()
@@ -844,6 +1341,12 @@ class PetManager(QObject):
 
         if window not in self._windows:
             return
+        if self._wardrobe_popup is not None and self._wardrobe_popup.pet_window is window:
+            try:
+                self._wardrobe_popup.close()
+            except Exception:
+                pass
+            self._wardrobe_popup = None
         window.hide()
         if self._active is window:
             self._active = next(
@@ -858,6 +1361,12 @@ class PetManager(QObject):
             self.start()
             return
         if self.is_any_visible:
+            if self._wardrobe_popup is not None:
+                try:
+                    self._wardrobe_popup.close()
+                except Exception:
+                    pass
+                self._wardrobe_popup = None
             for window in self._windows:
                 window.hide()
         else:
@@ -883,6 +1392,12 @@ class PetManager(QObject):
         self._update_tray()
 
     def hide_all(self) -> None:
+        if self._wardrobe_popup is not None:
+            try:
+                self._wardrobe_popup.close()
+            except Exception:
+                pass
+            self._wardrobe_popup = None
         for window in self._windows:
             window.hide()
         self._sync_watcher()
@@ -987,6 +1502,38 @@ class PetManager(QObject):
         self.save_settings()
         self._update_tray()
 
+    def set_typing_companion_enabled(self, enabled: bool) -> None:
+        self.settings.typing_companion_enabled = bool(enabled)
+        self._sync_watcher()
+        self.save_settings()
+        self._update_tray()
+
+    def set_edge_peek_enabled(self, enabled: bool) -> None:
+        self.settings.edge_peek_enabled = bool(enabled)
+        if not self.settings.edge_peek_enabled:
+            for w in self._windows:
+                w.clear_edge_peek(hop_in=True)
+        self.save_settings()
+
+    def export_share_pack(self, slug: str, out_path: Path) -> tuple[bool, str]:
+        character = self.by_slug.get(slug)
+        if character is None:
+            return False, "没有找到要导出的角色。"
+        try:
+            saved = export_character_pack(character, Path(out_path))
+            return True, f"已导出「{character.name}」安全分享包：{saved.name}"
+        except Exception as exc:
+            log.warning("导出 .deskling 分享包失败：%s", exc)
+            return False, f"导出失败：{exc}"
+
+    def import_share_pack(self, pack_path: Path) -> tuple[bool, str, CharacterConfig | None]:
+        try:
+            character = import_character_pack(Path(pack_path), self.characters_dir)
+        except Exception as exc:
+            log.warning("导入 .deskling 分享包失败：%s", exc)
+            return False, f"导入分享包失败：{exc}", None
+        return self.register_imported_character(character)
+
     def set_health_reminder_enabled(self, enabled: bool) -> None:
         self.settings.health_reminder_enabled = bool(enabled)
         self._last_health_reminder = time.monotonic()
@@ -995,6 +1542,31 @@ class PetManager(QObject):
 
     def set_health_reminder_minutes(self, minutes: int) -> None:
         self.settings.health_reminder_minutes = max(15, min(180, int(minutes)))
+        self.save_settings()
+
+    def set_fullscreen_dnd_enabled(self, enabled: bool) -> None:
+        self.settings.fullscreen_dnd_enabled = bool(enabled)
+        if not self.settings.fullscreen_dnd_enabled and self._in_fullscreen_dnd:
+            self._on_fullscreen_changed(False)
+        self._sync_watcher()
+        self.save_settings()
+        self._update_tray()
+
+    def set_render_quality(self, mode: str) -> None:
+        norm = str(mode or "auto").strip().lower()
+        if norm not in {"auto", "ultra", "balanced", "eco"}:
+            norm = "auto"
+        self.settings.render_quality = norm
+        self._sync_render_quality()
+        self.save_settings()
+
+    def set_global_hotkeys_enabled(self, enabled: bool) -> None:
+        self.settings.global_hotkeys_enabled = bool(enabled)
+        self._sync_hotkeys()
+        self.save_settings()
+
+    def set_use_blender_rig(self, enabled: bool) -> None:
+        self.settings.use_blender_rig = bool(enabled)
         self.save_settings()
 
     def apply_face_rig(self, slug: str, face_rig: dict[str, Any] | None) -> None:
@@ -1100,7 +1672,7 @@ class PetManager(QObject):
                 max(available.top() + 30, available.bottom() - 220 - self._rng.randint(0, 30)),
             ),
         ]
-        for i, (text, position) in enumerate(zip(chosen, positions)):
+        for i, (text, position) in enumerate(zip(chosen, positions, strict=False)):
             note = StickyNote(text, window.config, position, index=i)
             note.destroyed.connect(lambda _=None, n=note: self._forget_note(n))
             self._notes.append(note)
@@ -1230,25 +1802,59 @@ class PetManager(QObject):
 
     def build_context_menu(self, window: PetWindow) -> QMenu:
         menu = self._style_menu(QMenu())
-        header = QAction(self.character_icon(window.config), f"{window.config.name} · {window.config.subtitle}", menu)
-        header.setEnabled(False)
-        menu.addAction(header)
         prog = self.profile.for_character(window.config.slug)
-        affection = menu.addAction(f"   {prog.summary_text()} · 打卡 {max(1, prog.streak_days)} 天")
-        affection.setEnabled(False)
-        status = menu.addAction(f"   {window.model.stat_line()}")
-        status.setEnabled(False)
+        header = QAction(
+            self.character_icon(window.config),
+            f"{window.config.name} · Lv.{prog.level} · 饱腹 {int(window.model.hunger)}% · 电量 {int(window.model.energy)}%",
+            menu,
+        )
+        header.setEnabled(False)
+        header.setToolTip(f"{window.config.subtitle}\n{prog.summary_text()} · 打卡 {max(1, prog.streak_days)} 天\n{window.model.stat_line()}")
+        menu.addAction(header)
         menu.addSeparator()
 
         chat_act = menu.addAction(f"💬 和 {window.config.name} 聊天…")
         chat_act.triggered.connect(lambda _=False, w=window: QTimer.singleShot(0, lambda: self.show_chat(w)))
 
-        pat = menu.addAction("摸摸头（滚轮也能摸）")
+        char_custom = window.config.raw.get("custom_actions")
+        if isinstance(char_custom, list) and char_custom:
+            exclusive_menu = self._style_menu(menu.addMenu("✨ 专属动作"))
+            for entry in char_custom:
+                if not isinstance(entry, dict):
+                    continue
+                act_key = str(entry.get("id") or "").strip()
+                act_lbl = str(entry.get("label") or act_key).strip()
+                act_dur = float(entry.get("duration") or 4.0)
+                if not act_key or not act_lbl:
+                    continue
+                c_act = exclusive_menu.addAction(act_lbl)
+                c_act.triggered.connect(
+                    lambda _=False, w=window, k=act_key, d=act_dur: w.perform_action(k, d)
+                )
+
+        # Fold all play/actions/sleep/rage into one crisp submenu so top-level stays compact!
+        interact_menu = self._style_menu(menu.addMenu("🎭 互动与动作"))
+        pat = interact_menu.addAction("✋ 摸摸头（滚轮也能摸）")
         pat.triggered.connect(lambda _=False, w=window: w.pat(force=True))
+        interact_menu.addSeparator()
+
+        if isinstance(char_custom, list) and char_custom:
+            for entry in char_custom:
+                if not isinstance(entry, dict):
+                    continue
+                act_key = str(entry.get("id") or "").strip()
+                act_lbl = str(entry.get("label") or act_key).strip()
+                act_dur = float(entry.get("duration") or 4.0)
+                if not act_key or not act_lbl:
+                    continue
+                c_act = interact_menu.addAction(act_lbl)
+                c_act.triggered.connect(
+                    lambda _=False, w=window, k=act_key, d=act_dur: w.perform_action(k, d)
+                )
+            interact_menu.addSeparator()
 
         custom_labels = load_animation_labels(BUNDLED_ANIMATIONS_DIR)
         custom_labels.update(load_animation_labels(USER_ANIMATIONS_DIR))
-        perform_menu = self._style_menu(menu.addMenu("🎭 表演动作"))
         for default_label, act_key, dur in (
             ("👋 挥手打招呼", "wave", 2.6),
             ("💃 开心转圈跳舞", "dance", 3.4),
@@ -1258,73 +1864,48 @@ class PetManager(QObject):
             ("🙇 鞠躬致谢", "bow", 2.4),
         ):
             label = custom_labels.get(act_key, default_label)
-            act = perform_menu.addAction(label)
+            act = interact_menu.addAction(label)
             act.triggered.connect(
                 lambda _=False, w=window, k=act_key, d=dur: w.perform_action(k, d)
             )
+        interact_menu.addSeparator()
+        if window.sleeping:
+            sleep = interact_menu.addAction("☀️ 叫醒它")
+            sleep.triggered.connect(lambda _=False, w=window: w.wake_up(by_user=True))
+        else:
+            sleep = interact_menu.addAction("🌙 哄它睡觉")
+            sleep.triggered.connect(lambda _=False, w=window: w.sleep_now(auto=False))
+        rage_label = "💢 让它暴走"
+        if window.model.rage_cooldown > 0:
+            rage_label = f"还在消气（{int(window.model.rage_cooldown)} 秒）"
+        rage = interact_menu.addAction(rage_label)
+        rage.setEnabled(window.model.rage_cooldown <= 0 and not window.sleeping)
+        rage.triggered.connect(lambda _=False, w=window: w.force_rage(manual=True))
 
-        feed_menu = self._style_menu(menu.addMenu("投喂"))
+        # Non-modal continuous 3D wardrobe popup (closes main menu, stays open beside pet)
+        wardrobe_act = menu.addAction("👗 换装与 3D 饰品")
+        if wardrobe_act is not None:
+            wardrobe_act.setToolTip("打开紧凑非模态衣柜：连续切服装、多选 3D 饰品且不挡住角色")
+            wardrobe_act.triggered.connect(
+                lambda _=False, w=window: QTimer.singleShot(0, lambda: self.open_wardrobe_popup(w))
+            )
+
+        # Preserve signature showcase / performance actions directly in the context menu
+        show_sub = self._style_menu(menu.addMenu("✨ 特色表演动作"))
+        for hact in AFFECTION_HIDDEN_ACTIONS:
+            act = show_sub.addAction(hact.label)
+            if act is not None:
+                act.setEnabled(not window.sleeping)
+                act.triggered.connect(
+                    lambda _=False, w=window, k=hact.id, d=hact.duration: w.perform_action(k, d)
+                )
+
+        feed_menu = self._style_menu(menu.addMenu("🍰 投喂"))
         self.add_food_actions(feed_menu, window.feed_item)
 
         if window.config.has_costumes:
-            wardrobe_menu = self._style_menu(menu.addMenu("换装"))
+            wardrobe_menu = self._style_menu(menu.addMenu("👗 换装"))
             self.add_wardrobe_actions(wardrobe_menu, window)
-
-        switch_menu = self._style_menu(menu.addMenu("更换人物模型"))
-        for character in self.characters:
-            present_here = window.config.slug == character.slug
-            action = QAction(
-                self.character_icon(character),
-                f"{character.name} · {character.subtitle}" + ("（当前）" if present_here else ""),
-                switch_menu,
-            )
-            action.setCheckable(True)
-            action.setChecked(present_here)
-            action.setToolTip(
-                f"把当前同学换成{character.name}"
-                if not self.has_character(character.slug)
-                else f"切换到桌面上的{character.name}"
-            )
-            action.triggered.connect(
-                lambda _=False, slug=character.slug: QTimer.singleShot(
-                    40, lambda: self.switch_character(slug)
-                )
-            )
-            switch_menu.addAction(action)
-
-        summon_menu = self._style_menu(menu.addMenu("➕ 召唤同学到桌面"))
-        for character in self.characters:
-            existing = self.window_for_slug(character.slug)
-            if existing is not None and existing.isVisible():
-                label = f"收起 {character.name}"
-                action = QAction(self.character_icon(character), label, summon_menu)
-                action.setToolTip("再点一次就把这位同学收起至托盘。")
-                action.triggered.connect(
-                    lambda _=False, w=existing: QTimer.singleShot(
-                        0, lambda: self.collapse_window(w)
-                    )
-                )
-            else:
-                at_limit = existing is None and len(self._windows) >= self.settings.max_pets
-                label = f"显示 {character.name}" if existing is not None else f"召唤 {character.name}"
-                if at_limit:
-                    label = f"{character.name}（已达上限）"
-                action = QAction(self.character_icon(character), label, summon_menu)
-                action.setEnabled(not at_limit)
-                action.triggered.connect(
-                    lambda _=False, c=character: QTimer.singleShot(
-                        0, lambda: self.summon_character(c)
-                    )
-                )
-            summon_menu.addAction(action)
-        menu.addSeparator()
-
-        if window.sleeping:
-            sleep = menu.addAction("叫醒它")
-            sleep.triggered.connect(lambda _=False, w=window: w.wake_up(by_user=True))
-        else:
-            sleep = menu.addAction("哄它睡觉")
-            sleep.triggered.connect(lambda _=False, w=window: w.sleep_now(auto=False))
 
         if window.mode == "study":
             rem = int(window.pomodoro_remaining())
@@ -1332,17 +1913,13 @@ class PetManager(QObject):
             stop_label = (
                 f"🍅 结束番茄钟（剩 {mins:02d}:{secs:02d}）"
                 if window._study_is_pomodoro
-                else "下课，别学了"
+                else "📖 结束陪学"
             )
             study = menu.addAction(stop_label)
             study.triggered.connect(lambda _=False, w=window: w.stop_studying())
         else:
             pomo_today = self.settings.today_pomodoro_count()
-            pomo_title = (
-                f"🍅 番茄钟陪学（今日 {pomo_today} 个）"
-                if pomo_today > 0
-                else "🍅 番茄钟陪学"
-            )
+            pomo_title = f"🍅 番茄钟陪学（今日 {pomo_today}）" if pomo_today > 0 else "🍅 番茄钟陪学"
             pomo_menu = self._style_menu(menu.addMenu(pomo_title))
             pomo_menu.setEnabled(not window.sleeping)
             for label, pomo_mins in (
@@ -1358,24 +1935,78 @@ class PetManager(QObject):
             quick = pomo_menu.addAction("📖 快速陪学 30 秒")
             quick.triggered.connect(lambda _=False, w=window: w.study_now(30.0, pomodoro=False))
 
-        rage_label = "让它暴走"
-        if window.model.rage_cooldown > 0:
-            rage_label = f"还在消气（{int(window.model.rage_cooldown)} 秒）"
-        rage = menu.addAction(rage_label)
-        rage.setEnabled(window.model.rage_cooldown <= 0 and not window.sleeping)
-        rage.triggered.connect(lambda _=False, w=window: w.force_rage(manual=True))
         menu.addSeparator()
 
+        humans = [c for c in self.characters if not c.is_animal]
+        animals = [c for c in self.characters if c.is_animal]
+
+        def _populate_switch_menu(target_menu: QMenu, group: list[CharacterConfig], empty_text: str) -> None:
+            if not group:
+                empty_act = target_menu.addAction(empty_text)
+                if empty_act is not None:
+                    empty_act.setEnabled(False)
+                return
+            for character in group:
+                present_here = window.config.slug == character.slug
+                action = QAction(
+                    self.character_icon(character),
+                    f"{character.name} · {character.subtitle}" + ("（当前）" if present_here else ""),
+                    target_menu,
+                )
+                action.setCheckable(True)
+                action.setChecked(present_here)
+                action.triggered.connect(
+                    lambda _=False, slug=character.slug: QTimer.singleShot(
+                        40, lambda: self.switch_character(slug)
+                    )
+                )
+                target_menu.addAction(action)
+
+        def _populate_summon_menu(target_menu: QMenu, group: list[CharacterConfig], empty_text: str) -> None:
+            if not group:
+                empty_act = target_menu.addAction(empty_text)
+                if empty_act is not None:
+                    empty_act.setEnabled(False)
+                return
+            for character in group:
+                existing = self.window_for_slug(character.slug)
+                if existing is not None and existing.isVisible():
+                    label = f"收起 {character.name}"
+                    action = QAction(self.character_icon(character), label, target_menu)
+                    action.triggered.connect(
+                        lambda _=False, w=existing: QTimer.singleShot(
+                            0, lambda: self.collapse_window(w)
+                        )
+                    )
+                else:
+                    at_limit = existing is None and len(self._windows) >= self.settings.max_pets
+                    label = f"显示 {character.name}" if existing is not None else f"召唤 {character.name}"
+                    if at_limit:
+                        label = f"{character.name}（已达上限）"
+                    action = QAction(self.character_icon(character), label, target_menu)
+                    action.setEnabled(not at_limit)
+                    action.triggered.connect(
+                        lambda _=False, c=character: QTimer.singleShot(
+                            0, lambda: self.summon_character(c)
+                        )
+                    )
+                target_menu.addAction(action)
+
+        # Clean 2-level fold: 1 row for 更换模型 (人物/动物), 1 row for 召唤到桌面 (人物/动物)
+        switch_root = self._style_menu(menu.addMenu("🔄 更换模型"))
+        _populate_switch_menu(self._style_menu(switch_root.addMenu("🧍 人物模型")), humans, "暂无人物模型")
+        _populate_switch_menu(self._style_menu(switch_root.addMenu("🐾 动物萌宠")), animals, "暂无动物萌宠，去设置导入")
+
+        summon_root = self._style_menu(menu.addMenu("➕ 召唤到桌面"))
+        _populate_summon_menu(self._style_menu(summon_root.addMenu("🧍 召唤人物")), humans, "暂无人物模型")
+        _populate_summon_menu(self._style_menu(summon_root.addMenu("🐾 召唤动物")), animals, "暂无动物萌宠，去设置导入")
+
+        menu.addSeparator()
         settings = menu.addAction("⚙️ 偏好设置…")
         settings.triggered.connect(lambda _=False: QTimer.singleShot(0, self.show_settings))
-        folder = menu.addAction("打开角色素材文件夹")
-        folder.triggered.connect(lambda _=False, c=window.config: self.open_folder(c.folder))
         collapse = menu.addAction("收起至托盘")
-        collapse.setToolTip("把这个同学藏到托盘里，之后可以再次召唤。")
         collapse.triggered.connect(lambda _=False, w=window: self.collapse_window(w))
-        menu.addSeparator()
         quit_action = menu.addAction("完全退出程序")
-        quit_action.setToolTip("关闭所有桌宠和托盘图标。")
         quit_action.triggered.connect(self.quit_app)
         return menu
 

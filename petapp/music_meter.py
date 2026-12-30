@@ -61,13 +61,24 @@ def _com_release(ptr: ctypes.c_void_p) -> None:
 
 
 class _WasapiPeakReader:
-    """Thin COM wrapper around Windows ``IAudioMeterInformation::GetPeakValue``."""
+    """Thin COM wrapper around Windows ``IAudioMeterInformation::GetPeakValue``.
 
-    def __init__(self) -> None:
+    Automatically detects default playback device switches (e.g. plugging in
+    Bluetooth headphones or changing Windows sound output) by checking
+    ``IMMDevice::GetId()`` periodically while silent and rebinding seamlessly.
+    """
+
+    def __init__(self, *, device_check_interval: float = 4.0) -> None:
         self._enum_ptr = ctypes.c_void_p()
         self._dev_ptr = ctypes.c_void_p()
         self._meter_ptr = ctypes.c_void_p()
         self._get_peak_fn: Callable[[ctypes.c_void_p, object], int] | None = None
+        self._get_def_fn: Callable[..., int] | None = None
+        self._device_id: str = ""
+        self._device_check_interval = max(1.0, float(device_check_interval))
+        self._last_device_check = 0.0
+        self._silent_since = 0.0
+        self._com_inited = False
         self._failed_until = 0.0
         windll = getattr(ctypes, "windll", None) if win32.IS_WINDOWS else None
         self._ole32 = getattr(windll, "ole32", None) if windll is not None else None
@@ -81,8 +92,55 @@ class _WasapiPeakReader:
                     ctypes.POINTER(ctypes.c_void_p),
                 ]
                 self._ole32.CoCreateInstance.restype = ctypes.c_long
+                self._ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+                self._ole32.CoTaskMemFree.restype = None
             except Exception:
                 self._ole32 = None
+
+    def _read_device_id(self, dev_ptr: ctypes.c_void_p) -> str:
+        """Read ``IMMDevice::GetId()`` (vtable[5]) and free the COM string buffer."""
+
+        if not dev_ptr or not dev_ptr.value or self._ole32 is None:
+            return ""
+        try:
+            dvtbl = ctypes.cast(
+                ctypes.cast(dev_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            get_id_fn = ctypes.WINFUNCTYPE(
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            )(dvtbl[5])
+            str_ptr = ctypes.c_void_p()
+            if get_id_fn(dev_ptr, ctypes.byref(str_ptr)) != 0 or not str_ptr.value:
+                return ""
+            try:
+                return str(ctypes.wstring_at(str_ptr.value) or "")
+            finally:
+                self._ole32.CoTaskMemFree(str_ptr)
+        except Exception:
+            return ""
+
+    def _check_default_device_switched(self) -> bool:
+        """Return True if the Windows default audio render endpoint changed."""
+
+        if self._get_def_fn is None or not self._enum_ptr.value:
+            return False
+        probe_dev = ctypes.c_void_p()
+        try:
+            hr = self._get_def_fn(self._enum_ptr, 0, 1, ctypes.byref(probe_dev))
+            if hr != 0 or not probe_dev.value:
+                return False
+            new_id = self._read_device_id(probe_dev)
+            if new_id and self._device_id and new_id != self._device_id:
+                log.info("检测到系统默认播放设备切换，重新绑定音频律动监测")
+                return True
+            return False
+        except Exception:
+            return False
+        finally:
+            _com_release(probe_dev)
 
     def _acquire(self) -> bool:
         if self._ole32 is None:
@@ -91,10 +149,13 @@ class _WasapiPeakReader:
         if now < self._failed_until:
             return False
         self.close()
-        try:
-            self._ole32.CoInitializeEx(None, 2)
-        except Exception:
-            pass
+        if not self._com_inited:
+            try:
+                # COINIT_APARTMENTTHREADED (2); safe if Qt already initialized STA.
+                self._ole32.CoInitializeEx(None, 2)
+                self._com_inited = True
+            except Exception:
+                pass
         try:
             hr = self._ole32.CoCreateInstance(
                 ctypes.byref(_CLSID_MM_DEVICE_ENUMERATOR),
@@ -117,11 +178,13 @@ class _WasapiPeakReader:
                 ctypes.c_int,
                 ctypes.POINTER(ctypes.c_void_p),
             )(evtbl[4])
+            self._get_def_fn = get_def
             hr2 = get_def(self._enum_ptr, 0, 1, ctypes.byref(self._dev_ptr))
             if hr2 != 0 or not self._dev_ptr.value:
                 self.close()
                 self._failed_until = now + 8.0
                 return False
+            self._device_id = self._read_device_id(self._dev_ptr)
             dvtbl = ctypes.cast(
                 ctypes.cast(self._dev_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
                 ctypes.POINTER(ctypes.c_void_p),
@@ -154,6 +217,8 @@ class _WasapiPeakReader:
                 ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_float),
             )(mvtbl[3])
+            self._last_device_check = now
+            self._silent_since = 0.0
             return True
         except Exception as exc:
             log.debug("WASAPI 音频电平初始化失败: %s", exc)
@@ -172,13 +237,35 @@ class _WasapiPeakReader:
             if hr != 0:
                 self.close()
                 return 0.0
-            return max(0.0, min(1.0, float(peak.value)))
+            val = max(0.0, min(1.0, float(peak.value)))
+            now = time.monotonic()
+            if val <= 0.002:
+                if self._silent_since <= 0.0:
+                    self._silent_since = now
+                elif (
+                    now - self._silent_since >= self._device_check_interval
+                    and now - self._last_device_check >= self._device_check_interval
+                ):
+                    self._last_device_check = now
+                    if self._check_default_device_switched():
+                        self.close()
+                        if self._acquire() and self._get_peak_fn is not None:
+                            hr_retry = self._get_peak_fn(self._meter_ptr, ctypes.byref(peak))
+                            if hr_retry == 0:
+                                return max(0.0, min(1.0, float(peak.value)))
+                        return 0.0
+            else:
+                self._silent_since = 0.0
+            return val
         except Exception:
             self.close()
             return 0.0
 
     def close(self) -> None:
         self._get_peak_fn = None
+        self._get_def_fn = None
+        self._device_id = ""
+        self._silent_since = 0.0
         _com_release(self._meter_ptr)
         _com_release(self._dev_ptr)
         _com_release(self._enum_ptr)

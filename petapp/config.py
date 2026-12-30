@@ -12,6 +12,7 @@ from typing import Any, Iterable, Mapping
 
 from . import net
 from .motion import MotionProfile
+from .voice_dsp import VoiceProfile
 from .sockets import (
     ACCESSORY_SLOTS,
     DEFAULT_FOOD_MOUNT,
@@ -40,7 +41,7 @@ POSE_ALIASES = {
 #: Characters that ship with the app.  These are the "system initial"
 #: classmates: they can be hidden/re-summoned but never deleted from the
 #: settings panel.  The slugs are stable across translations.
-SYSTEM_CHARACTER_SLUGS: tuple[str, ...] = ("xiaoman", "laowang", "linlin", "elaina")
+SYSTEM_CHARACTER_SLUGS: tuple[str, ...] = ("xingmo", "yume_3d", "moli")
 
 #: Shared hard cap for simultaneous desktop pets across Settings, Manager and UI.
 MAX_PETS_LIMIT = 6
@@ -277,9 +278,14 @@ class CharacterConfig:
     )
     motion: MotionProfile = field(default_factory=MotionProfile)
     rage_threshold: float = 99.5
+    category: str = "human"
+    voice_profile: VoiceProfile = field(default_factory=VoiceProfile)
     raw: dict[str, Any] = field(default_factory=dict)
 
     # -- convenience ----------------------------------------------------
+    @property
+    def is_animal(self) -> bool:
+        return self.category == "animal"
     @property
     def rig_enabled(self) -> bool:
         """True when every articulated layer needed by the ragdoll exists."""
@@ -724,6 +730,7 @@ def load_character(folder: Path) -> CharacterConfig:
     }
     # Only the four bundled initial directory slugs are locked system characters.
     system = slug in SYSTEM_CHARACTER_SLUGS
+    category = _infer_character_category(raw)
 
     return CharacterConfig(
         slug=slug,
@@ -760,8 +767,32 @@ def load_character(folder: Path) -> CharacterConfig:
         rage_threshold=max(
             1.0, min(100.0, _as_float(raw.get("rage_threshold"), 99.5))
         ),
+        category=category,
+        voice_profile=VoiceProfile.from_mapping(raw.get("voice_profile")),
         raw=raw,
     )
+
+
+_ANIMAL_SPECIES_TAGS = frozenset(
+    {"cat", "dog", "fox", "penguin", "rabbit", "panda", "bear", "bird", "animal", "pet"}
+)
+
+
+def _infer_character_category(raw: Mapping[str, Any]) -> str:
+    """Return ``'animal'`` for pet/animal models and ``'human'`` otherwise."""
+
+    explicit = str(raw.get("category", "") or "").strip().lower()
+    if explicit in {"animal", "pet"}:
+        return "animal"
+    if explicit == "human":
+        return "human"
+    rec = raw.get("reconstruct_info")
+    if isinstance(rec, Mapping):
+        if str(rec.get("mode", "") or "") == "reconstruct_pet3d":
+            return "animal"
+        if str(rec.get("species", "") or "").strip().lower() in _ANIMAL_SPECIES_TAGS:
+            return "animal"
+    return "human"
 
 
 def load_characters(characters_dir: Path) -> list[CharacterConfig]:
@@ -797,9 +828,25 @@ class Settings:
     social_enabled: bool = True
     #: System audio rhythm detection (auto-groove when music is playing).
     music_dance_enabled: bool = True
+    #: Privacy-safe anonymous typing cadence accompaniment (no keylogging).
+    typing_companion_enabled: bool = True
+    #: Allow pets to snap & peek curiously from left/right screen borders.
+    edge_peek_enabled: bool = True
     #: Periodic water / stretch health reminder.
     health_reminder_enabled: bool = False
     health_reminder_minutes: int = 45
+    #: Automatically pause/hide pets while a fullscreen game, video, or presentation runs.
+    fullscreen_dnd_enabled: bool = True
+    #: 3D rendering quality tier: "auto" | "ultra" | "balanced" | "eco".
+    render_quality: str = "auto"
+    #: Fine-grained physics & motion multipliers (VRM 3D / Live2D / GLB / 2.5D).
+    head_track_gain: float = 1.0
+    spine_sway_gain: float = 1.0
+    wind_strength: float = 1.0
+    #: System-wide boss-key (Ctrl+Alt+H) and quick-chat (Ctrl+Alt+K) hotkeys.
+    global_hotkeys_enabled: bool = True
+    #: Prefer local Blender (when installed) for industrial heat-map 3D rigging & mesh cleanup.
+    use_blender_rig: bool = True
     #: Daily Pomodoro completion tracker.
     pomodoro_count: int = 0
     pomodoro_date: str = ""
@@ -860,13 +907,32 @@ class Settings:
             "tts_enabled",
             "social_enabled",
             "music_dance_enabled",
+            "typing_companion_enabled",
+            "edge_peek_enabled",
             "health_reminder_enabled",
+            "fullscreen_dnd_enabled",
+            "global_hotkeys_enabled",
+            "use_blender_rig",
             "mischief_enabled",
             "auto_watch",
             "first_run",
         ):
             if field_name in raw:
                 setattr(settings, field_name, bool(raw[field_name]))
+        if isinstance(raw.get("render_quality"), str):
+            cand_q = raw["render_quality"].strip().lower()
+            if cand_q in {"auto", "ultra", "balanced", "eco"}:
+                settings.render_quality = cand_q
+        for float_field, lo, hi in (
+            ("head_track_gain", 0.0, 2.0),
+            ("spine_sway_gain", 0.0, 2.0),
+            ("wind_strength", 0.0, 2.5),
+        ):
+            if float_field in raw:
+                try:
+                    setattr(settings, float_field, max(lo, min(hi, round(float(raw[float_field]), 2))))
+                except (TypeError, ValueError):
+                    pass
         if "health_reminder_minutes" in raw:
             try:
                 settings.health_reminder_minutes = max(15, min(180, int(raw["health_reminder_minutes"])))

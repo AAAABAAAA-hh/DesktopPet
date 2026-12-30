@@ -44,7 +44,7 @@ class OptimizationV3Tests(unittest.TestCase):
         cls.characters = load_characters(paths.CHARACTERS_DIR)
         cls.common = CommonAssets(cls.catalog, paths.ICON_FILE)
 
-    def _make_window(self, slug: str = "elaina") -> PetWindow:
+    def _make_window(self, slug: str = "xingmo") -> PetWindow:
         cfg = next(c for c in self.characters if c.slug == slug)
         assets = CharacterAssets(cfg, self.catalog, self.common)
 
@@ -71,7 +71,7 @@ class OptimizationV3Tests(unittest.TestCase):
         self.assertGreaterEqual(pad_top, 88)
         self.assertGreaterEqual(pad_bottom, 28)
 
-        win = self._make_window("xiaoman")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         fake_view = mock.MagicMock()
         win._renderer = renderer.Web3DRenderer(fake_view)
@@ -94,7 +94,7 @@ class OptimizationV3Tests(unittest.TestCase):
     def test_opencv_face_landmarks_detect_bundled_25d_characters(self) -> None:
         if not vision.opencv_available():
             self.skipTest("OpenCV not available")
-        for slug in ("elaina", "青岚"):
+        for slug in ("xingmo", "青岚"):
             char_dir = paths.CHARACTERS_DIR / slug
             img_path = web3d_view.anime25d_image_path(char_dir)
             if img_path is None:
@@ -112,7 +112,7 @@ class OptimizationV3Tests(unittest.TestCase):
     # Item 5: Body-zone differentiated interactions & state sync
     # ------------------------------------------------------------------
     def test_body_zone_classification_and_reactions(self) -> None:
-        win = self._make_window("elaina")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         win._facing = 1
         hx, hy, hw, hh = win.config.head_rect
@@ -158,7 +158,7 @@ class OptimizationV3Tests(unittest.TestCase):
         self.assertIn(win._bubble.text, win.config.lines["belly"])
 
     def test_sync_web3d_renderer_pushes_perched_pet_height_and_zone(self) -> None:
-        win = self._make_window("xiaoman")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         fake_view = mock.MagicMock()
         win._renderer = renderer.Web3DRenderer(fake_view)
@@ -262,6 +262,13 @@ const p0 = projectToLogicalPx(camUnpadded, 144, 216, headTop, 0, 0);
 const p1 = projectToLogicalPx(camPadded, padW, padH, headTop, 144 * 0.50, 216 * 0.42);
 if (Math.abs(p0.px - p1.px) > 0.05 || Math.abs(p0.py - p1.py) > 0.05) {
   throw new Error('Padded projection shifted logical pixel position: ' + JSON.stringify({ p0, p1 }));
+}
+// Non-zero X point MUST also match 1:1 (catches horizontal aspect squish in setViewOffset!)
+const sidePt = new THREE.Vector3(0.35, 1.0, 0);
+const s0 = projectToLogicalPx(camUnpadded, 144, 216, sidePt, 0, 0);
+const s1 = projectToLogicalPx(camPadded, padW, padH, sidePt, 144 * 0.50, 216 * 0.42);
+if (Math.abs(s0.px - s1.px) > 0.05 || Math.abs(s0.py - s1.py) > 0.05) {
+  throw new Error('Padded projection squished horizontal aspect ratio: ' + JSON.stringify({ s0, s1 }));
 }
 // High jump + raised hands (y = 2.05) and wide waving hand (x = 0.92) must be strictly inside [-1, 1] NDC!
 const highHand = new THREE.Vector3(0, 2.05, 0).project(camPadded);
@@ -384,6 +391,17 @@ console.log('V32_JS_OK');
             (meipass / "cv2" / "data" / "haarcascade_frontalface_default.xml").write_text(
                 "<opencv_storage/>", encoding="utf-8"
             )
+            (qt6 / "bin").mkdir(parents=True, exist_ok=True)
+            (qt6 / "bin" / "Qt6WebEngineCore.dll").write_bytes(b"DLL")
+            (loc_dir / "en-US.pak").write_bytes(b"LOC")
+            (meipass / "assets" / "animations").mkdir(parents=True, exist_ok=True)
+            (meipass / "assets" / "animations" / "idle_loop.vrma").write_bytes(b"glTF")
+            (meipass / "assets" / "templates").mkdir(parents=True, exist_ok=True)
+            (meipass / "assets" / "templates" / "shibainu.glb").write_bytes(b"glTF")
+            (meipass / "assets" / "templates" / "fox.glb").write_bytes(b"glTF")
+            (meipass / "assets" / "templates" / "husky.glb").write_bytes(b"glTF")
+            (meipass / "assets" / "models").mkdir(parents=True, exist_ok=True)
+            (meipass / "assets" / "models" / "mobilenetv2-12.onnx").write_bytes(b"ONNX")
 
             # build_exe fixes Conda's broken `Prefix = ..` to `Prefix = ../..`
             build_exe._patch_qtwebengine_conf(dist_dir)
@@ -417,15 +435,15 @@ console.log('V32_JS_OK');
             (bundled / "xiaoman").mkdir(parents=True)
             (bundled / "xiaoman" / "config.json").write_text('{"name":"bundled"}', encoding="utf-8")
             (bundled / "xiaoman" / "model.vrm").write_bytes(b"glTF_VRM")
-            (bundled / "elaina").mkdir(parents=True)
-            (bundled / "elaina" / "anime25d.json").write_text('{"mode":"anime25d"}', encoding="utf-8")
-            (bundled / "elaina" / "body_full.png").write_bytes(b"PNG")
+            (bundled / "xingmo").mkdir(parents=True)
+            (bundled / "xingmo" / "anime25d.json").write_text('{"mode":"anime25d"}', encoding="utf-8")
+            (bundled / "xingmo" / "body_full.png").write_bytes(b"PNG")
 
             # Simulate legacy 2D character folders already existing in %APPDATA%
             (appdata_chars / "xiaoman").mkdir(parents=True)
             (appdata_chars / "xiaoman" / "config.json").write_text('{"name":"user_custom"}', encoding="utf-8")
-            (appdata_chars / "elaina").mkdir(parents=True)
-            (appdata_chars / "elaina" / "config.json").write_text('{"name":"elaina_user"}', encoding="utf-8")
+            (appdata_chars / "xingmo").mkdir(parents=True)
+            (appdata_chars / "xingmo" / "config.json").write_text('{"name":"elaina_user"}', encoding="utf-8")
 
             with mock.patch.object(paths, "FROZEN", True), mock.patch.object(
                 paths, "BUNDLED_CHARACTERS_DIR", bundled
@@ -438,11 +456,11 @@ console.log('V32_JS_OK');
                 '{"name":"user_custom"}',
                 "不得覆盖用户已有 config.json",
             )
-            self.assertTrue((appdata_chars / "elaina" / "anime25d.json").is_file())
-            self.assertTrue((appdata_chars / "elaina" / "body_full.png").is_file())
+            self.assertTrue((appdata_chars / "xingmo" / "anime25d.json").is_file())
+            self.assertTrue((appdata_chars / "xingmo" / "body_full.png").is_file())
 
     def test_runtime_3d_failure_falls_back_cleanly_to_2d_renderer(self) -> None:
-        win = self._make_window("xiaoman")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         fake_view = mock.MagicMock()
         win._renderer = renderer.Web3DRenderer(fake_view)
@@ -462,8 +480,9 @@ console.log('V32_JS_OK');
         self.addCleanup(dlg.close)
         dlg._name_edit.setText("幻化测试")
         info = dlg.info()
-        self.assertEqual(info.generation_mode, "local_anime25d")
-        self.assertTrue(info.recreate_3d)
+        # v4.0 upgrades default image import to smart visual auto-routing (human VRM vs cat/dog 3D)
+        self.assertEqual(info.generation_mode, "auto_3d")
+        self.assertFalse(info.recreate_3d)
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

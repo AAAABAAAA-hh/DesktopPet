@@ -1,7 +1,7 @@
 """Generic one-image character packager for Deskling.
 
-This is the single production pipeline behind **every** character, including the
-bundled Elaina and the “➕ 导入新角色” button:
+This is the single production pipeline behind **every** imported 2D/2.5D
+character and the “➕ 导入新角色” button:
 
 1. load any local image (PNG / JPEG / WEBP / animated first frame, EXIF aware);
 2. keep an existing alpha channel, or key out a flat background with a
@@ -35,7 +35,7 @@ from typing import Any, Mapping
 from PyQt6.QtCore import QRect, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen
 
-from . import ai_recreate, cloud_ai, vision
+from . import ai_recreate, cloud_ai, live2d, mesh3d, pet3d_reconstructor, vision, vrm_reconstructor
 from .config import CharacterConfig, load_character
 from .image_utils import qimage_rgba_view
 from .motion import MotionProfile
@@ -143,6 +143,7 @@ def package_character(
     image_api_key: str = "",
     image_api_base: str = "",
     image_api_model: str = "",
+    use_blender_rig: bool = False,
     progress_cb: Any = None,
 ) -> CharacterConfig:
     """Build a complete layered character folder and return its config."""
@@ -151,6 +152,29 @@ def package_character(
     characters_dir = Path(characters_dir)
     if not source.is_file():
         raise ValueError(f"找不到文件：{source}")
+
+    # Direct Live2D (.model3.json or .zip containing .model3.json) import
+    if live2d.is_live2d_source(source):
+        resolved_name, resolved_slug = _resolve_character_identity(
+            source,
+            characters_dir,
+            name=name,
+            slug=slug,
+            existing_slugs=existing_slugs,
+            existing_names=existing_names,
+            default_name="Live2D新伙伴",
+        )
+        folder = live2d.package_live2d_character(
+            source,
+            characters_dir,
+            name=resolved_name,
+            slug=resolved_slug,
+            subtitle=(str(subtitle or "").strip() or "Live2D 动态立绘角色")[:60],
+            scale=max(0.45, min(1.35, float(scale))),
+            accent=_safe_accent(accent) if accent else DEFAULT_ACCENT,
+            bust_mode=bool(bust_mode),
+        )
+        return load_character(folder)
 
     # Direct .vrm or .glb 3D model import
     if source.suffix.lower() in {".vrm", ".glb"}:
@@ -261,11 +285,61 @@ def package_character(
         use_ai_cutout = vision.rembg_available() or vision.opencv_available()
     else:
         use_ai_cutout = bool(ai_cutout)
+    breed_variant = ""
+    semantic_label = ""
+    detected_category = "human"
+    if generation_mode == "auto_3d":
+        from . import subject_classifier
+
+        if progress_cb:
+            progress_cb("正在通过视觉 AI 识别图片主体（人物 / 各类萌宠）…")
+        cls_res = subject_classifier.classify_subject(
+            image,
+            source_path=source,
+            name=str(name or ""),
+        )
+        generation_mode = cls_res.recommended_mode
+        breed_variant = cls_res.breed_variant
+        semantic_label = cls_res.semantic_label
+        detected_category = "animal" if cls_res.kind != "human" else "human"
+        if progress_cb:
+            progress_cb(
+                f"已识别为{cls_res.label_zh}（置信度 {int(round(cls_res.confidence * 100))}%），准备开始 3D 建模…"
+            )
+    elif generation_mode not in {"reconstruct_vrm"}:
+        from . import subject_classifier
+
+        cls_hint = subject_classifier.classify_subject(image, source_path=source, name=str(name or ""))
+        if cls_hint.kind != "human":
+            detected_category = "animal"
+            semantic_label = cls_hint.semantic_label
+            if not breed_variant:
+                breed_variant = cls_hint.breed_variant
+
     if progress_cb:
         progress_cb("正在进行智能抠图与轮廓分割…")
     cutout, sticker_mode, cutout_method = _prepare_subject(image, use_ai_cutout)
-    want_local_stylize = recreate_3d or generation_mode == "local_anime25d"
-    want_anime25d = want_local_stylize or generation_mode in {"anime25d", "cloud_anime"}
+    _PET_3D_MODES = {
+        "reconstruct_pet3d",
+        "reconstruct_dog3d",
+        "reconstruct_cat3d",
+        "reconstruct_fox3d",
+        "reconstruct_penguin3d",
+        "reconstruct_rabbit3d",
+        "reconstruct_panda3d",
+        "reconstruct_bear3d",
+        "reconstruct_bird3d",
+    }
+    want_reconstruct_vrm = generation_mode == "reconstruct_vrm"
+    want_reconstruct_pet3d = generation_mode in _PET_3D_MODES
+    want_local_mesh3d = generation_mode in {"local_mesh3d", "local_anime_mesh3d"}
+    want_local_stylize = recreate_3d or generation_mode in {"local_anime25d", "local_anime_mesh3d"}
+    want_anime25d = (
+        not want_reconstruct_vrm
+        and not want_reconstruct_pet3d
+        and not want_local_mesh3d
+        and (want_local_stylize or generation_mode in {"anime25d", "cloud_anime"})
+    )
     if want_local_stylize:
         if progress_cb:
             progress_cb("正在本地 AI 二次元幻化与风格化渲染…")
@@ -273,6 +347,8 @@ def package_character(
         cutout_method = f"{cutout_method}+anime3d"
         if big_head is None:
             big_head = False
+    elif (want_local_mesh3d or want_reconstruct_vrm or want_reconstruct_pet3d) and big_head is None:
+        big_head = False
     canvas, content = _place_on_canvas(cutout)
     geometry = _measure_layers(canvas)
     head_layer, body_layer = _slice_layers(canvas, geometry)
@@ -409,7 +485,44 @@ def package_character(
             json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        if want_anime25d:
+        if want_reconstruct_vrm:
+            vrm_info = vrm_reconstructor.reconstruct_humanoid_vrm(
+                canvas,
+                folder / "model.vrm",
+                title=resolved_name,
+                progress_cb=progress_cb,
+            )
+            config["render_mode"] = "vrm3d"
+            config["category"] = "human"
+            config["reconstruct_info"] = vrm_info
+        elif want_reconstruct_pet3d:
+            if generation_mode != "reconstruct_pet3d" and generation_mode.startswith("reconstruct_") and generation_mode.endswith("3d"):
+                sp_hint = generation_mode[len("reconstruct_") : -len("3d")]
+            else:
+                sp_hint = pet3d_reconstructor.infer_species_hint(resolved_name, source.stem)
+            pet_info = pet3d_reconstructor.reconstruct_quadruped_glb(
+                canvas,
+                folder / "model.glb",
+                species_hint=sp_hint,
+                breed_variant=breed_variant,
+                semantic_label=semantic_label,
+                use_blender_rig=use_blender_rig,
+                progress_cb=progress_cb,
+            )
+            config["render_mode"] = "glb3d"
+            config["category"] = "animal"
+            config["reconstruct_info"] = pet_info
+        elif want_local_mesh3d:
+            mesh_info = mesh3d.build_volumetric_glb_from_image(
+                canvas,
+                folder / "model.glb",
+                progress_cb=progress_cb,
+            )
+            config["render_mode"] = "glb3d"
+            config["category"] = detected_category
+            config["mesh3d_info"] = mesh_info
+        elif want_anime25d:
+            config["category"] = detected_category
             if progress_cb:
                 progress_cb("正在提取面部与眼部关键点以启用 2.5D 眨眼与表情…")
             style_tag = (
@@ -428,6 +541,7 @@ def package_character(
                 json.dumps(meta_25d, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
+        config.setdefault("category", detected_category)
         (folder / "config.json").write_text(
             json.dumps(config, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",

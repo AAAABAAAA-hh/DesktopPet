@@ -7,12 +7,14 @@ users can replace them with their own recordings.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .tts import ZERO_LIPSYNC, AudioLipSyncTrack, LocalTTSEngine, analyze_wav_lipsync
+from .tts import ZERO_LIPSYNC, AudioLipSyncTrack, LocalTTSEngine, analyze_wav_lipsync, sanitize_tts_text
 
 if TYPE_CHECKING:
     from .config import CharacterConfig
@@ -48,6 +50,7 @@ class SoundPlayer:
         self._last_voice = 0.0
         self._voice_hold_until = 0.0
         self._voice_cursor: dict[tuple[str, str], int] = {}
+        self._manifest_cache: dict[tuple[Path, int], dict[str, Path]] = {}
         self._track_cache: dict[tuple[Path, int], AudioLipSyncTrack | None] = {}
         self._active_track: AudioLipSyncTrack | None = None
         self._active_track_started = 0.0
@@ -154,43 +157,137 @@ class SoundPlayer:
         stem = Path(name).stem
         return self._play(self.sounds_dir / f"{stem}.wav", f"sfx:{stem}", min_interval)
 
-    def _pick_voice_candidates(self, character: "CharacterConfig", kind: str) -> list[Path]:
-        folder = character.folder / "voice"
-        if not folder.exists():
-            return []
-        if kind in {"angry", "rage"}:
-            direct = [folder / "angry.wav"]
-        elif kind in {"happy", "pat", "eat"}:
-            direct = [folder / "happy.wav"]
-        elif kind == "sleep":
-            direct = [folder / "sleep.wav"]
-        else:
-            direct = []
+    @staticmethod
+    def _norm_manifest_key(text: str) -> str:
+        cleaned = sanitize_tts_text(text)
+        return re.sub(r"[\s，。！？、,.!?;；：:♪✨~～…—\-（）()]+", "", cleaned).lower()
 
-        direct_existing = [p for p in direct if p.is_file()]
-        if direct_existing:
-            return direct_existing
+    def _lookup_manifest_clip(self, character: "CharacterConfig", text: str) -> Path | None:
+        manifest_path = character.folder / "voice" / "manifest.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            cache_key = (manifest_path.resolve(), int(manifest_path.stat().st_mtime_ns))
+        except OSError:
+            return None
+        mapping = self._manifest_cache.get(cache_key)
+        if mapping is None:
+            mapping = {}
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                voice_dir = manifest_path.parent.resolve()
+                if isinstance(raw, dict):
+                    for line_text, rel_name in raw.items():
+                        if not isinstance(line_text, str) or not isinstance(rel_name, str):
+                            continue
+                        cand = (voice_dir / rel_name).resolve()
+                        if cand.is_file() and cand.is_relative_to(voice_dir):
+                            nk = self._norm_manifest_key(line_text)
+                            if nk:
+                                mapping[nk] = cand
+            except Exception as exc:
+                log.debug("语音清单读取跳过 (%s): %s", manifest_path, exc)
+            if len(self._manifest_cache) > 32:
+                self._manifest_cache.clear()
+            self._manifest_cache[cache_key] = mapping
+        return mapping.get(self._norm_manifest_key(text)) or self._lookup_manifest_fallback(mapping, text)
 
-        pool = sorted(p for p in folder.glob("voice_*.wav") if p.is_file())
-        if not pool:
-            pool = sorted(p for p in folder.glob("*.wav") if p.is_file())
-        if not pool:
-            return []
+    def _lookup_manifest_fallback(self, mapping: dict[str, Path], text: str) -> Path | None:
+        """Match manifest even when dynamic suffix like '（25 分钟）' is appended."""
+        stripped = re.sub(r"[（(][^）)]{1,24}[）)]\s*$", "", str(text or "")).strip()
+        if stripped and stripped != text:
+            hit = mapping.get(self._norm_manifest_key(stripped))
+            if hit is not None:
+                return hit
+        nk = self._norm_manifest_key(stripped or text)
+        if len(nk) >= 6:
+            for key, path in mapping.items():
+                if len(key) >= 6 and (nk.startswith(key) or key.startswith(nk)):
+                    return path
+        return None
 
-        cursor_key = (character.slug, kind)
+    def _rotate_pool(self, slug: str, kind: str, pool: list[Path]) -> list[Path]:
+        cursor_key = (slug, kind)
         idx = self._voice_cursor.get(cursor_key, 0) % len(pool)
         self._voice_cursor[cursor_key] = idx + 1
         return pool[idx:] + pool[:idx]
 
-    def voice(self, character: "CharacterConfig", kind: str = "poke") -> bool:
-        """Play one of the character's voice clips, rotating through voice_*.wav."""
+    def _pick_voice_candidates(self, character: "CharacterConfig", kind: str) -> list[Path]:
+        folder = character.folder / "voice"
+        if not folder.exists():
+            return []
+
+        norm_kind = re.sub(r"[^a-z0-9_-]", "", str(kind or "").strip().lower())
+
+        def _collect_prefix(prefix: str) -> list[Path]:
+            items: list[Path] = []
+            exact = folder / f"{prefix}.wav"
+            if exact.is_file():
+                items.append(exact)
+            for extra in sorted(folder.glob(f"{prefix}_*.wav")):
+                if extra.is_file() and not extra.name.lower().startswith("ref_"):
+                    items.append(extra)
+            return items
+
+        # 1. Exact action/emotion match (e.g. sing.wav, baozi.wav, drag.wav, eat.wav, study.wav)
+        if norm_kind and norm_kind != "poke":
+            direct_pool = _collect_prefix(norm_kind)
+            if direct_pool:
+                return self._rotate_pool(character.slug, norm_kind, direct_pool)
+
+        # 2. Semantic fallback groups
+        if norm_kind in {"angry", "rage"}:
+            grp = _collect_prefix("angry")
+            if grp:
+                return self._rotate_pool(character.slug, "angry", grp)
+        elif norm_kind in {"eat", "feed"}:
+            grp = _collect_prefix("eat") or _collect_prefix("happy")
+            if grp:
+                return self._rotate_pool(character.slug, "eat", grp)
+        elif norm_kind in {"pat", "head_top", "belly"}:
+            grp = _collect_prefix("pat") + _collect_prefix("happy")
+            if grp:
+                return self._rotate_pool(character.slug, "pat", grp)
+        elif norm_kind == "sleep":
+            grp = _collect_prefix("sleep")
+            if grp:
+                return self._rotate_pool(character.slug, "sleep", grp)
+        elif norm_kind in {"happy", "study", "sing", "idol_dance", "greet", "baozi", "dance", "wave", "jump", "shy", "bow"}:
+            grp = _collect_prefix("happy")
+            if grp:
+                return self._rotate_pool(character.slug, "happy", grp)
+
+        # 3. Generic character voice pool (always excluding ref_*.wav reference audio!)
+        pool = sorted(
+            p for p in folder.glob("voice_*.wav")
+            if p.is_file() and not p.name.lower().startswith("ref_")
+        )
+        if not pool:
+            pool = sorted(
+                p for p in folder.glob("*.wav")
+                if p.is_file() and not p.name.lower().startswith("ref_")
+            )
+        if not pool:
+            return []
+        return self._rotate_pool(character.slug, norm_kind or "poke", pool)
+
+    def voice(self, character: "CharacterConfig", kind: str = "poke", *, text: str = "") -> bool:
+        """Play the exact manifest clip for ``text`` when present, otherwise rotate by ``kind``."""
 
         if not self.enabled:
             return False
         now = time.monotonic()
         if now - self._last_voice < 0.45:
             return False
+        candidates: list[Path] = []
+        if text:
+            exact = self._lookup_manifest_clip(character, text)
+            if exact is not None:
+                candidates.append(exact)
         for path in self._pick_voice_candidates(character, kind):
+            if path not in candidates:
+                candidates.append(path)
+        for path in candidates:
             if self._play(path, f"voice:{path}", 0.0):
                 self._last_voice = now
                 track = self._load_track(path)
@@ -202,14 +299,58 @@ class SoundPlayer:
                 return True
         return False
 
+    def has_manifest_clip(self, character: "CharacterConfig", text: str) -> bool:
+        """Return True if ``character`` ships a studio voice clip matching ``text``."""
+        return bool(text) and self._lookup_manifest_clip(character, text) is not None
+
     def speak_tts(self, character: "CharacterConfig", text: str, *, force: bool = False) -> bool:
-        """Synthesize and play ``text`` offline via Windows SAPI5 with real-time lip-sync."""
+        """Synthesize and play ``text`` in the character's exclusive voice with real-time lip-sync."""
 
         if not self.enabled or self._tts is None:
             return False
         if not force and not self.tts_enabled:
             return False
         slug = character.slug
+
+        # Animal companions (e.g. Moli the cat) should NEVER speak human TTS during normal interactions!
+        if not force and getattr(character, "category", "human") == "animal":
+            exact_clip = self._lookup_manifest_clip(character, text)
+            if exact_clip is not None and self._play(exact_clip, f"voice:{exact_clip}", 0.0):
+                now = time.monotonic()
+                track = self._load_track(exact_clip)
+                hold = max(0.45, min(12.0, track.duration)) if track is not None else 1.2
+                self._last_voice = now
+                self._voice_hold_until = now + hold
+                self._active_track = track
+                self._active_track_started = now
+                self._active_track_slug = slug
+                return True
+            return False
+
+        # Zero-latency path: when the character ships an exact pre-cloned studio clip for this line
+        if self.tts_voice == "auto":
+            exact_clip = self._lookup_manifest_clip(character, text)
+            if exact_clip is not None and self._play(exact_clip, f"voice:{exact_clip}", 0.0):
+                now = time.monotonic()
+                track = self._load_track(exact_clip)
+                hold = max(0.45, min(12.0, track.duration)) if track is not None else 1.2
+                self._last_voice = now
+                self._voice_hold_until = now + hold
+                self._active_track = track
+                self._active_track_started = now
+                self._active_track_slug = slug
+                return True
+            # If this character ships a studio manifest voice pack with a dedicated clone backend
+            # and we are not in forced AI-chat TTS mode, fall back to its situational studio WAVs
+            # rather than jarring generic Edge TTS!
+            vp = getattr(character, "voice_profile", None) or {}
+            if (
+                not force
+                and isinstance(vp, dict)
+                and vp.get("clone_backend")
+                and (character.folder / "voice" / "manifest.json").is_file()
+            ):
+                return False
 
         def _on_ready(wav_path: Path, track: AudioLipSyncTrack | None) -> None:
             if not self.enabled or (not force and not self.tts_enabled):
@@ -228,5 +369,7 @@ class SoundPlayer:
             slug=slug,
             rate=self.tts_rate,
             voice_pref=self.tts_voice,
+            voice_profile=getattr(character, "voice_profile", None),
+            character_folder=getattr(character, "folder", None),
             on_ready=_on_ready,
         )

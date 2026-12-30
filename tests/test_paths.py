@@ -37,9 +37,9 @@ class PathTests(unittest.TestCase):
         try:
             seeded = paths.ensure_characters_dir()
             self.assertEqual(seeded, folder / "characters")
-            self.assertTrue((seeded / "azhai" / "config.json").is_file())
+            self.assertTrue((seeded / "xingmo" / "config.json").is_file())
             # A second call must not wipe or re-copy anything.
-            marker = seeded / "azhai" / "edited.txt"
+            marker = seeded / "xingmo" / "edited.txt"
             marker.write_text("keep me", encoding="utf-8")
             paths.ensure_characters_dir()
             self.assertTrue(marker.is_file())

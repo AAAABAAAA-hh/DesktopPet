@@ -252,3 +252,81 @@ class ActivityWatcher(QObject):
         elif category == "other":
             self.last_category = "other"
             self._candidate_count = 0
+
+
+class FullscreenWatcher(QObject):
+    """Debounced watcher emitting ``fullscreen_changed(bool)`` for auto Do-Not-Disturb."""
+
+    fullscreen_changed = pyqtSignal(bool)
+
+    def __init__(
+        self,
+        *,
+        exclude_provider: object | None = None,
+        probe: object | None = None,
+        interval_ms: int = 1400,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._exclude_provider = exclude_provider
+        self._probe = probe
+        self._timer = QTimer(self)
+        self._timer.setInterval(max(500, int(interval_ms)))
+        self._timer.timeout.connect(self._poll)
+        self._running = False
+        self._active = False
+        self._pending_state: bool | None = None
+        self._pending_hits = 0
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        if self._running or (not win32.IS_WINDOWS and self._probe is None):
+            return
+        self._running = True
+        self._pending_state = None
+        self._pending_hits = 0
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._running = False
+        self._timer.stop()
+        self._pending_state = None
+        self._pending_hits = 0
+        if self._active:
+            self._active = False
+            self.fullscreen_changed.emit(False)
+
+    def _poll(self) -> None:
+        if not self._running:
+            return
+        exclude: set[int] = set(self._exclude_provider()) if callable(self._exclude_provider) else set()
+        if callable(self._probe):
+            is_fs = bool(self._probe(exclude))
+        else:
+            is_fs = win32.is_fullscreen_app_active(exclude)
+
+        if is_fs == self._active:
+            self._pending_state = None
+            self._pending_hits = 0
+            return
+
+        # Enter fullscreen after 2 consecutive hits (~2.8s); exit immediately on 1 hit for snappy return
+        required = 2 if is_fs else 1
+        if self._pending_state != is_fs:
+            self._pending_state = is_fs
+            self._pending_hits = 1
+        else:
+            self._pending_hits += 1
+
+        if self._pending_hits >= required:
+            self._active = is_fs
+            self._pending_state = None
+            self._pending_hits = 0
+            self.fullscreen_changed.emit(is_fs)

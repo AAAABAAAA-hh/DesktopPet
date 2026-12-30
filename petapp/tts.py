@@ -16,17 +16,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import queue
 import re
 import threading
+import time
+import urllib.request
+import uuid
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
+
+from .voice_dsp import VoiceProfile, process_wav_file_inplace
 
 log = logging.getLogger(__name__)
 
@@ -45,49 +51,89 @@ ZERO_LIPSYNC: tuple[float, float, float, float, float] = (0.0, 0.0, 0.0, 0.0, 0.
 
 #: User-selectable neural voice presets shown in Settings.
 NEURAL_VOICE_PRESETS: tuple[tuple[str, str], ...] = (
-    ("auto", "✨ 按角色自动匹配真人声线（推荐）"),
+    ("auto", "✨ 按角色自动匹配专属音色（推荐）"),
     ("zh-CN-XiaoyiNeural", "🎀 元气少女 · 晓伊（甜美活泼）"),
     ("zh-CN-XiaoxiaoNeural", "🌸 温柔清甜 · 晓晓（自然亲切）"),
-    ("zh-CN-XiaobeiNeural", "🍡 俏皮萌音 · 晓北（古灵精怪）"),
+    ("zh-TW-HsiaoChenNeural", "🎐 清甜柔音 · 晓臻（二次元温柔）"),
+    ("zh-CN-liaoning-XiaobeiNeural", "🍡 俏皮萌音 · 晓北（古灵精怪）"),
     ("zh-CN-YunxiNeural", "⚡ 阳光少年 · 云希（生动幽默）"),
     ("zh-CN-YunjianNeural", "🎙️ 沉稳男声 · 云健（磁性大气）"),
 )
 
-_VALID_VOICE_IDS: frozenset[str] = frozenset(vid for vid, _ in NEURAL_VOICE_PRESETS)
+_VALID_VOICE_IDS: frozenset[str] = frozenset(
+    {vid for vid, _ in NEURAL_VOICE_PRESETS} | {"zh-CN-XiaobeiNeural"}
+)
 
-#: Curated per-character voice & pitch casting for bundled classmates.
-_CHARACTER_VOICE_CAST: dict[str, tuple[str, str]] = {
-    "xiaoman": ("zh-CN-XiaoyiNeural", "+3Hz"),
-    "linlin": ("zh-CN-XiaoxiaoNeural", "+2Hz"),
-    "elaina": ("zh-CN-XiaoxiaoNeural", "+0Hz"),
-    "laowang": ("zh-CN-YunxiNeural", "+0Hz"),
-    "azhai": ("zh-CN-YunxiNeural", "-2Hz"),
-    "vroid_sakura": ("zh-CN-XiaoyiNeural", "+4Hz"),
-    "vroid_sora": ("zh-CN-YunxiNeural", "+2Hz"),
-    "yume_3d": ("zh-CN-XiaoyiNeural", "+2Hz"),
-    "青岚": ("zh-CN-XiaoxiaoNeural", "+1Hz"),
-    "暗影汐布": ("zh-CN-XiaoxiaoNeural", "-1Hz"),
+_EDGE_VOICE_ALIASES: dict[str, str] = {
+    "zh-CN-XiaobeiNeural": "zh-CN-liaoning-XiaobeiNeural",
 }
+
+#: Curated per-character voice & vocal-timbre casting for bundled original characters.
+_CHARACTER_VOICE_PROFILES: dict[str, VoiceProfile] = {
+    "xingmo": VoiceProfile(voice="zh-CN-XiaoyiNeural", pitch="+8Hz", rate_offset=1, formant_shift=1.06, brightness=0.20, warmth=0.06),
+    "yume_3d": VoiceProfile(voice="zh-TW-HsiaoYuNeural", pitch="+6Hz", formant_shift=1.07, brightness=0.20),
+    "moli": VoiceProfile(voice="zh-CN-XiaoyiNeural", pitch="+6Hz", formant_shift=1.05, brightness=0.14),
+    "xiaoman": VoiceProfile(voice="zh-CN-XiaoyiNeural", pitch="+4Hz", formant_shift=1.04, brightness=0.16),
+    "linlin": VoiceProfile(voice="zh-CN-XiaoxiaoNeural", pitch="+2Hz", formant_shift=1.02, brightness=0.10, warmth=0.12),
+    "laowang": VoiceProfile(voice="zh-CN-YunxiNeural", pitch="+0Hz", formant_shift=1.00, warmth=0.08),
+    "azhai": VoiceProfile(voice="zh-CN-YunjianNeural", pitch="-3Hz", formant_shift=0.95, warmth=0.18),
+    "vroid_sakura": VoiceProfile(voice="zh-CN-XiaoyiNeural", pitch="+8Hz", formant_shift=1.08, brightness=0.22),
+    "vroid_sora": VoiceProfile(voice="zh-CN-YunxiNeural", pitch="+4Hz", formant_shift=1.03),
+}
+
+#: Legacy ``(voice_id, pitch_str)`` mapping kept for backward-compatibility callers & tests.
+_CHARACTER_VOICE_CAST: dict[str, tuple[str, str]] = {
+    slug: (prof.voice, prof.pitch) for slug, prof in _CHARACTER_VOICE_PROFILES.items()
+}
+
+
+def resolve_voice_profile(
+    slug: str,
+    preferred: str = "auto",
+    character_profile: VoiceProfile | None = None,
+) -> VoiceProfile:
+    """Resolve the effective :class:`VoiceProfile` for ``slug`` given user preference."""
+
+    pref = str(preferred or "auto").strip()
+    if pref != "auto" and pref in _VALID_VOICE_IDS:
+        return VoiceProfile(voice=pref, pitch="+0Hz")
+
+    key = str(slug or "").strip()
+    base = (
+        _CHARACTER_VOICE_PROFILES.get(key)
+        or _CHARACTER_VOICE_PROFILES.get(key.lower())
+    )
+    if base is None:
+        pool = (
+            VoiceProfile(voice="zh-CN-XiaoyiNeural", pitch="+3Hz", formant_shift=1.03, brightness=0.12),
+            VoiceProfile(voice="zh-CN-XiaoxiaoNeural", pitch="+1Hz", formant_shift=1.00, brightness=0.08),
+            VoiceProfile(voice="zh-TW-HsiaoChenNeural", pitch="+2Hz", formant_shift=1.02, brightness=0.10),
+        )
+        digest = hashlib.sha256(key.encode("utf-8")).digest()
+        base = pool[digest[0] % len(pool)]
+
+    if character_profile is None:
+        return base
+
+    return VoiceProfile(
+        voice=character_profile.voice or base.voice,
+        pitch=character_profile.pitch if (character_profile.voice or character_profile.pitch != "+0Hz") else base.pitch,
+        rate_offset=character_profile.rate_offset if character_profile.rate_offset != 0 else base.rate_offset,
+        formant_shift=character_profile.formant_shift if abs(character_profile.formant_shift - 1.0) >= 0.005 else base.formant_shift,
+        brightness=character_profile.brightness if abs(character_profile.brightness) >= 0.01 else base.brightness,
+        warmth=character_profile.warmth if abs(character_profile.warmth) >= 0.01 else base.warmth,
+        ref_audio=character_profile.ref_audio or base.ref_audio,
+        ref_text=character_profile.ref_text or base.ref_text,
+        clone_url=character_profile.clone_url or base.clone_url,
+        clone_backend=character_profile.clone_backend or base.clone_backend,
+    )
 
 
 def resolve_neural_voice(slug: str, preferred: str = "auto") -> tuple[str, str]:
     """Return ``(voice_id, pitch_str)`` for ``slug`` given user preference."""
 
-    pref = str(preferred or "auto").strip()
-    if pref != "auto" and pref in _VALID_VOICE_IDS:
-        return pref, "+0Hz"
-    key = str(slug or "").strip()
-    if key in _CHARACTER_VOICE_CAST:
-        return _CHARACTER_VOICE_CAST[key]
-    if key.lower() in _CHARACTER_VOICE_CAST:
-        return _CHARACTER_VOICE_CAST[key.lower()]
-    # Deterministic pleasant female voice for imported custom characters
-    pool = (
-        ("zh-CN-XiaoyiNeural", "+2Hz"),
-        ("zh-CN-XiaoxiaoNeural", "+1Hz"),
-    )
-    digest = hashlib.sha256(key.encode("utf-8")).digest()
-    return pool[digest[0] % len(pool)]
+    prof = resolve_voice_profile(slug, preferred)
+    return prof.voice or "zh-CN-XiaoyiNeural", prof.pitch or "+0Hz"
 
 
 def sanitize_tts_text(text: str, max_chars: int = 120) -> str:
@@ -299,7 +345,7 @@ def _synthesize_edge_neural_wav(
     voice: str = "zh-CN-XiaoyiNeural",
     rate: int = 1,
     pitch: str = "+0Hz",
-    timeout: float = 8.0,
+    timeout: float = 5.5,
 ) -> bool:
     """Synthesize natural human neural speech via Microsoft Edge TTS and decode to PCM WAV."""
 
@@ -310,9 +356,10 @@ def _synthesize_edge_neural_wav(
         return False
 
     rate_str = _rate_to_edge_percent(rate)
+    actual_voice = _EDGE_VOICE_ALIASES.get(voice, voice)
 
     async def _fetch_mp3() -> bytes:
-        comm = edge_tts.Communicate(text, voice=voice, rate=rate_str, pitch=pitch)
+        comm = edge_tts.Communicate(text, voice=actual_voice, rate=rate_str, pitch=pitch)
         buf = bytearray()
         async for chunk in comm.stream():
             if chunk.get("type") == "audio" and chunk.get("data"):
@@ -360,6 +407,205 @@ def _synthesize_edge_neural_wav(
         return False
 
 
+_GRADIO_REF_UPLOAD_CACHE: dict[tuple[str, str, int], str] = {}
+_DEFAULT_GPT_SOVITS_SPACE = "https://lj1995-gpt-sovits-proplus.hf.space"
+
+
+def _save_normalized_wav_bytes(raw_wav: bytes, dest_wav: Path, *, target_sr: int = 24000) -> bool:
+    """Decode WAV bytes, resample cleanly to ``target_sr`` mono 16-bit PCM, trim silence & save."""
+
+    if len(raw_wav) < 128:
+        return False
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    tmp_raw = dest_wav.with_suffix(".raw.wav")
+    try:
+        tmp_raw.write_bytes(raw_wav)
+        with wave.open(str(tmp_raw), "rb") as wf:
+            if wf.getcomptype() != "NONE":
+                return False
+            sr = int(wf.getframerate())
+            nch = int(wf.getnchannels())
+            sw = int(wf.getsampwidth())
+            frames = wf.readframes(wf.getnframes())
+        pcm = _decode_pcm_mono(frames, sw, nch)
+        if pcm.size < 200 or sr <= 0:
+            return False
+        if sr != target_sr:
+            new_len = max(1, int(round(pcm.size * target_sr / float(sr))))
+            x_old = np.linspace(0.0, 1.0, pcm.size, dtype=np.float64)
+            x_new = np.linspace(0.0, 1.0, new_len, dtype=np.float64)
+            pcm = np.interp(x_new, x_old, pcm).astype(np.float32)
+            sr = target_sr
+        loud = np.flatnonzero(np.abs(pcm) > 0.008)
+        if loud.size > 0:
+            pad = int(sr * 0.05)
+            pcm = pcm[max(0, int(loud[0]) - pad) : min(pcm.size, int(loud[-1]) + pad)]
+        peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
+        if peak > 1e-4:
+            pcm = pcm * np.float32(min(2.2, 0.78 / peak))
+        out_i16 = np.clip(pcm * 32767.0, -32767.0, 32767.0).astype(np.int16)
+        tmp_out = dest_wav.with_suffix(".tmp.wav")
+        with wave.open(str(tmp_out), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(out_i16.tobytes())
+        tmp_out.replace(dest_wav)
+        return True
+    except Exception as exc:
+        log.debug("克隆语音 WAV 归一化失败: %s", exc)
+        return False
+    finally:
+        tmp_raw.unlink(missing_ok=True)
+
+
+def _synthesize_gpt_sovits_gradio_wav(
+    text: str,
+    dest_wav: Path,
+    *,
+    ref_wav: Path,
+    ref_text: str,
+    space_base: str = _DEFAULT_GPT_SOVITS_SPACE,
+    speed: float = 1.0,
+    timeout: float = 16.0,
+) -> bool:
+    """Zero-shot character voice cloning via a Gradio GPT-SoVITS v2 Pro Plus Space."""
+
+    if not ref_wav.is_file():
+        return False
+    base = str(space_base or _DEFAULT_GPT_SOVITS_SPACE).rstrip("/")
+    if not base.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        return False
+    try:
+        cache_key = (base, str(ref_wav.resolve()), int(ref_wav.stat().st_mtime_ns))
+        server_ref = _GRADIO_REF_UPLOAD_CACHE.get(cache_key)
+        if not server_ref:
+            boundary = f"----DesklingVoice{uuid.uuid4().hex}"
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files"; filename="{ref_wav.name}"\r\n'
+                f"Content-Type: audio/wav\r\n\r\n"
+            ).encode("utf-8") + ref_wav.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            up_req = urllib.request.Request(
+                f"{base}/gradio_api/upload",
+                data=body,
+                headers={
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "User-Agent": "Deskling/4.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(up_req, timeout=min(10.0, timeout)) as resp:
+                uploaded = json.loads(resp.read().decode("utf-8"))
+            if not (isinstance(uploaded, list) and uploaded):
+                return False
+            server_ref = str(uploaded[0])
+            _GRADIO_REF_UPLOAD_CACHE[cache_key] = server_ref
+
+        payload = {
+            "data": [
+                {"path": server_ref, "meta": {"_type": "gradio.FileData"}},
+                ref_text or "",
+                "中文",
+                text,
+                "中文",
+                "凑四句一切",
+                15,
+                1.0,
+                0.9,
+                not bool(ref_text),
+                max(0.75, min(1.35, float(speed))),
+                False,
+                None,
+            ]
+        }
+        call_req = urllib.request.Request(
+            f"{base}/gradio_api/call/get_tts_wav",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Deskling/4.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(call_req, timeout=min(10.0, timeout)) as resp:
+            job = json.loads(resp.read().decode("utf-8"))
+        event_id = str(job.get("event_id") or "").strip()
+        if not event_id:
+            return False
+
+        sse_req = urllib.request.Request(
+            f"{base}/gradio_api/call/get_tts_wav/{event_id}",
+            headers={"User-Agent": "Deskling/4.0"},
+        )
+        audio_url = ""
+        last_event = ""
+        with urllib.request.urlopen(sse_req, timeout=timeout) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("event:"):
+                    last_event = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_str = line[5:].strip()
+                    if last_event == "error":
+                        return False
+                    if last_event == "complete":
+                        parsed = json.loads(data_str)
+                        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                            audio_url = str(parsed[0].get("url") or "")
+                            if not audio_url and parsed[0].get("path"):
+                                audio_url = f"{base}/gradio_api/file={parsed[0]['path']}"
+                        break
+        if not audio_url:
+            return False
+
+        dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "Deskling/4.0"})
+        with urllib.request.urlopen(dl_req, timeout=min(12.0, timeout)) as resp:
+            wav_bytes = resp.read()
+        return _save_normalized_wav_bytes(wav_bytes, dest_wav)
+    except Exception as exc:
+        log.debug("GPT-SoVITS 零样本音色克隆回退: %s", exc)
+        return False
+
+
+def _synthesize_gpt_sovits_local_wav(
+    text: str,
+    dest_wav: Path,
+    *,
+    ref_wav: Path,
+    ref_text: str,
+    api_url: str = "http://127.0.0.1:9880/tts",
+    speed: float = 1.0,
+    timeout: float = 12.0,
+) -> bool:
+    """Synthesize via a user-hosted local GPT-SoVITS v2 API server (``api_v2.py``)."""
+
+    if not ref_wav.is_file():
+        return False
+    url = str(api_url or "http://127.0.0.1:9880/tts").strip()
+    if not url.startswith(("http://127.0.0.1", "http://localhost")):
+        return False
+    try:
+        payload = {
+            "text": text,
+            "text_lang": "zh",
+            "ref_audio_path": str(ref_wav.resolve()),
+            "prompt_text": ref_text or "",
+            "prompt_lang": "zh",
+            "speed_factor": max(0.75, min(1.35, float(speed))),
+            "media_type": "wav",
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Deskling/4.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            wav_bytes = resp.read()
+        return _save_normalized_wav_bytes(wav_bytes, dest_wav)
+    except Exception as exc:
+        log.debug("本机 GPT-SoVITS 服务回退: %s", exc)
+        return False
+
+
 def _synthesize_sapi_wav(text: str, dest_wav: Path, *, rate: int = 1, prefer_zh: bool = True) -> bool:
     """Offline fallback: synthesize ``text`` to PCM WAV via Windows SAPI5."""
 
@@ -398,6 +644,52 @@ def _synthesize_sapi_wav(text: str, dest_wav: Path, *, rate: int = 1, prefer_zh:
         return False
 
 
+class EdgeTTSCircuitBreaker:
+    """Fast-fail offline guard preventing repeated network timeouts on Edge-TTS.
+
+    After ``failure_threshold`` consecutive failures (e.g. offline laptop or
+    blocked WebSocket), Edge-TTS is bypassed for ``cooldown_seconds`` so local
+    SAPI5 speaks instantaneously without waiting for network timeouts.
+    """
+
+    def __init__(
+        self,
+        *,
+        failure_threshold: int = 2,
+        cooldown_seconds: float = 240.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.cooldown_seconds = max(5.0, float(cooldown_seconds))
+        self._clock = clock or time.monotonic
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+
+    @property
+    def is_open(self) -> bool:
+        return self._clock() < self._open_until
+
+    def allow_attempt(self) -> bool:
+        return not self.is_open
+
+    def record_success(self) -> None:
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+
+    def record_failure(self) -> bool:
+        """Record a failed attempt; return True if this failure tripped the breaker."""
+
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self.failure_threshold:
+            self._open_until = self._clock() + self.cooldown_seconds
+            return True
+        return False
+
+    def reset(self) -> None:
+        self._consecutive_failures = 0
+        self._open_until = 0.0
+
+
 class LocalTTSEngine:
     """Asynchronous neural-first TTS synthesizer with bounded on-disk WAV cache."""
 
@@ -407,12 +699,25 @@ class LocalTTSEngine:
         *,
         max_files: int = 96,
         synthesizer: Callable[[str, Path, int], bool] | None = None,
+        edge_breaker: EdgeTTSCircuitBreaker | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.max_files = max(8, int(max_files))
         self._synthesizer = synthesizer
+        self._edge_breaker = edge_breaker or EdgeTTSCircuitBreaker()
+        self._clone_breaker = EdgeTTSCircuitBreaker(failure_threshold=2, cooldown_seconds=180.0)
         self._queue: queue.Queue[
-            tuple[int, str, str, int, str, Callable[[Path, AudioLipSyncTrack | None], None]] | None
+            tuple[
+                int,
+                str,
+                str,
+                int,
+                str,
+                VoiceProfile | None,
+                Path | None,
+                Callable[[Path, AudioLipSyncTrack | None], None],
+            ]
+            | None
         ] = queue.Queue()
         self._gen = 0
         self._lock = threading.Lock()
@@ -437,10 +742,17 @@ class LocalTTSEngine:
             self._sapi_cached = sapi_available()
         return self._sapi_cached
 
-    def cache_path(self, text: str, slug: str, rate: int, voice_pref: str = "auto") -> Path:
-        voice_id, pitch = resolve_neural_voice(slug, voice_pref)
+    def cache_path(
+        self,
+        text: str,
+        slug: str,
+        rate: int,
+        voice_pref: str = "auto",
+        voice_profile: VoiceProfile | None = None,
+    ) -> Path:
+        prof = resolve_voice_profile(slug, voice_pref, voice_profile)
         backend = "neural" if (self._synthesizer is None and self.neural_available) else "local"
-        key = f"{backend}|v2|{voice_id}|{pitch}|{rate}|{text}".encode("utf-8")
+        key = f"{backend}|v3|{prof.cache_signature()}|{rate}|{text}".encode("utf-8")
         digest = hashlib.sha256(key).hexdigest()[:24]
         return self.cache_dir / f"tts_{digest}.wav"
 
@@ -451,6 +763,8 @@ class LocalTTSEngine:
         slug: str,
         rate: int = 1,
         voice_pref: str = "auto",
+        voice_profile: VoiceProfile | None = None,
+        character_folder: Path | None = None,
         on_ready: Callable[[Path, AudioLipSyncTrack | None], None],
     ) -> bool:
         """Queue text for synthesis; invokes ``on_ready(wav_path, track)`` when ready."""
@@ -476,7 +790,7 @@ class LocalTTSEngine:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
-        self._queue.put((gen, cleaned, slug, eff_rate, voice_pref, on_ready))
+        self._queue.put((gen, cleaned, slug, eff_rate, voice_pref, voice_profile, character_folder, on_ready))
         return True
 
     def cancel_pending(self) -> None:
@@ -524,27 +838,77 @@ class LocalTTSEngine:
                 item = self._queue.get()
                 if item is None:
                     break
-                gen, text, slug, rate, voice_pref, on_ready = item
+                gen, text, slug, rate, voice_pref, voice_profile, char_folder, on_ready = item
                 with self._lock:
                     if gen != self._gen or self._closed:
                         continue
-                wav_path = self.cache_path(text, slug, rate, voice_pref)
+                prof = resolve_voice_profile(slug, voice_pref, voice_profile)
+                wav_path = self.cache_path(text, slug, rate, voice_pref, voice_profile)
                 ok = wav_path.is_file() and wav_path.stat().st_size > 44
                 if not ok:
                     if self._synthesizer is not None:
                         ok = bool(self._synthesizer(text, wav_path, rate))
                     else:
-                        voice_id, pitch = resolve_neural_voice(slug, voice_pref)
-                        if self.neural_available:
+                        # Priority 1: Zero-shot character voice clone (when character supplies ref_audio)
+                        if (
+                            prof.ref_audio
+                            and prof.clone_backend
+                            and char_folder is not None
+                            and self._clone_breaker.allow_attempt()
+                        ):
+                            ref_path = (char_folder / prof.ref_audio).resolve()
+                            if ref_path.is_file() and ref_path.is_relative_to(char_folder.resolve()):
+                                speed_f = max(0.8, min(1.25, 1.0 + (rate + prof.rate_offset) * 0.04))
+                                if prof.clone_backend == "gpt_sovits_local":
+                                    ok = _synthesize_gpt_sovits_local_wav(
+                                        text,
+                                        wav_path,
+                                        ref_wav=ref_path,
+                                        ref_text=prof.ref_text,
+                                        api_url=prof.clone_url or "http://127.0.0.1:9880/tts",
+                                        speed=speed_f,
+                                    )
+                                elif prof.clone_backend == "gpt_sovits_gradio":
+                                    ok = _synthesize_gpt_sovits_gradio_wav(
+                                        text,
+                                        wav_path,
+                                        ref_wav=ref_path,
+                                        ref_text=prof.ref_text,
+                                        space_base=prof.clone_url or _DEFAULT_GPT_SOVITS_SPACE,
+                                        speed=speed_f,
+                                    )
+                                if ok:
+                                    self._clone_breaker.record_success()
+                                elif self._clone_breaker.record_failure():
+                                    log.info("专属音色克隆服务暂不可用，自动切换角色定制神经声线")
+
+                        # Priority 2: Edge Neural TTS + per-character spectral formant/timbre shaping
+                        if not ok and self.neural_available and self._edge_breaker.allow_attempt():
+                            eff_rate = max(-5, min(5, rate + prof.rate_offset))
                             ok = _synthesize_edge_neural_wav(
-                                text, wav_path, voice=voice_id, rate=rate, pitch=pitch
+                                text,
+                                wav_path,
+                                voice=prof.voice or "zh-CN-XiaoyiNeural",
+                                rate=eff_rate,
+                                pitch=prof.pitch or "+0Hz",
                             )
+                            if ok:
+                                self._edge_breaker.record_success()
+                                if prof.needs_dsp:
+                                    process_wav_file_inplace(wav_path, prof)
+                            elif self._edge_breaker.record_failure():
+                                log.info(
+                                    "Edge 真人语音连续连接失败，%d 秒内自动直走离线本机语音避免卡顿",
+                                    int(self._edge_breaker.cooldown_seconds),
+                                )
+                        # Priority 3: Offline Windows SAPI5 + per-character timbre shaping
                         if not ok and com_inited:
-                            # Seamless offline fallback when network is unavailable
                             fallback_path = wav_path.with_name(f"sapi_{wav_path.name}")
                             ok = fallback_path.is_file() and fallback_path.stat().st_size > 44
                             if not ok:
                                 ok = _synthesize_sapi_wav(text, fallback_path, rate=rate)
+                                if ok and prof.needs_dsp:
+                                    process_wav_file_inplace(fallback_path, prof)
                             if ok:
                                 wav_path = fallback_path
                     if ok:

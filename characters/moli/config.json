@@ -1,0 +1,239 @@
+{
+  "name": "墨狸",
+  "slug": "moli",
+  "subtitle": "中华田园狸花猫 · 踏雪招财小霸王",
+  "order": 2.5,
+  "scale": 0.84,
+  "temper": 0.85,
+  "accent": "#E57A44",
+  "category": "animal",
+  "render_mode": "glb3d",
+  "system": false,
+  "bust_mode": false,
+  "posture": "stand",
+  "canvas": [
+    720,
+    1080
+  ],
+  "head_rect": [
+    0.22,
+    0.12,
+    0.56,
+    0.34
+  ],
+  "body_rect": [
+    0.16,
+    0.4,
+    0.68,
+    0.56
+  ],
+  "mouth": [
+    0.5,
+    0.32
+  ],
+  "avatar": "avatar.png",
+  "layers": {
+    "body": "body.png",
+    "walk": "body.png",
+    "dangle": "body.png"
+  },
+  "expressions": {
+    "normal": "body.png"
+  },
+  "exclusive_accessories": [
+    {
+      "id": "lucky_cap",
+      "label": "🧧 招财唐装瓜皮帽",
+      "slot": "headwear",
+      "description": "锦缎正红鎏金招财瓜皮帽，帽顶镶嵌翠玉珠与双金穗"
+    },
+    {
+      "id": "fish_scarf",
+      "label": "🧣 小鱼干暖冬红围巾",
+      "slot": "neck",
+      "description": "暖烘烘红白条纹针织围巾，垂挂一条小鱼干毛绒挂坠"
+    }
+  ],
+  "outfits": [
+    {
+      "id": "default",
+      "label": "🐯 经典中华大狸花",
+      "description": "银灰暖棕鱼骨虎斑与石榴红金铃项圈"
+    },
+    {
+      "id": "ginger_tabby",
+      "label": "🍊 招财暖橘大橘猫",
+      "description": "温暖奶油橘色虎斑毛皮与翡翠青锦缎项圈",
+      "materials": [
+        {
+          "match": "Mat_Moli_BaseCoat|Mat_Moli_FurShell_|Mat_Moli_EarFluff",
+          "mode": "fur_shift",
+          "targetHue": 31,
+          "satFloor": 0.56,
+          "satScale": 1.55,
+          "lightBias": 0.14,
+          "preserveWhite": true
+        },
+        {
+          "match": "Mat_Moli_GarnetSilk",
+          "mode": "solid",
+          "color": "#217460"
+        }
+      ]
+    },
+    {
+      "id": "tuxedo_gentleman",
+      "label": "🎩 优雅黑礼服绅士猫",
+      "description": "丝绒炭黑礼服背毛 + Blender 精雕白衬衫胸襟与绯红领结",
+      "hide_meshes": [
+        "Moli_Collar",
+        "Moli_Bell",
+        "Moli_JadeCharm"
+      ],
+      "equip_prop": "tuxedo_bowtie",
+      "prop_slot": "neck",
+      "materials": [
+        {
+          "match": "Mat_Moli_BaseCoat|Mat_Moli_FurShell_|Mat_Moli_EarFluff",
+          "mode": "darken",
+          "targetHue": 225,
+          "satScale": 0.18,
+          "lightScale": 0.24,
+          "preserveWhite": true
+        }
+      ]
+    },
+    {
+      "id": "snow_cat",
+      "label": "❄️ 冰雪软萌白猫",
+      "description": "蓬松奶白雪色猫毛与晴空蓝丝绸项圈",
+      "materials": [
+        {
+          "match": "Mat_Moli_BaseCoat|Mat_Moli_FurShell_|Mat_Moli_EarFluff",
+          "mode": "lighten",
+          "targetHue": 36,
+          "satScale": 0.22,
+          "lightMin": 0.78,
+          "lightBias": 0.42
+        },
+        {
+          "match": "Mat_Moli_GarnetSilk",
+          "mode": "solid",
+          "color": "#4BA8E8"
+        }
+      ]
+    }
+  ],
+  "custom_actions": [
+    {
+      "id": "knead",
+      "label": "🐾 软垫踩奶呼噜（专属云朵软垫）",
+      "duration": 4.2,
+      "line": "呼噜呼噜～踩踩软垫，今天也是最幸福的小狸花！",
+      "particles": "heart"
+    },
+    {
+      "id": "yarn_play",
+      "label": "🧶 追玩绯红毛线球（扭屁股扑击）",
+      "duration": 5.0,
+      "line": "瞄准——扭扭屁股——看我中华狸花无影喵喵拳！",
+      "particles": "sparkle"
+    },
+    {
+      "id": "groom",
+      "label": "👅 优雅舔爪洗脸（白手套理毛）",
+      "duration": 5.0,
+      "line": "舔舔白手套，把额头的王字虎斑擦得亮晶晶的喵～",
+      "particles": "heart"
+    },
+    {
+      "id": "box_nap",
+      "label": "📦 钻进快递纸箱（探头揣手手）",
+      "duration": 5.0,
+      "line": "纸箱才是本喵的王座！人类不许偷看本喵揣手手～",
+      "particles": "sparkle"
+    },
+    {
+      "id": "stretch",
+      "label": "🐱 经典猫式伸懒腰（弓背拉筋）",
+      "duration": 4.0,
+      "line": "唔喵——拉个大大的猫式懒腰，顺便提醒你活动下脖子！",
+      "particles": "sparkle"
+    },
+    {
+      "id": "beckon",
+      "label": "🧧 招财猫招手祈福（红金招财蒲团）",
+      "duration": 4.2,
+      "line": "喵呜招财进宝！好运、欧气和小鱼干全都招到你桌面上来！",
+      "particles": "sparkle"
+    }
+  ],
+  "lines": {
+    "idle": [
+      "呼噜……本喵正在巡视桌面领地，一切正常喵。",
+      "尾巴尖甩呀甩～人类，是不是该进贡小鱼干了？",
+      "额头有王字的狸花猫，可都是桌面守卫小霸王！",
+      "阳光真舒服……好想找个快递纸箱钻进去打盹呀。"
+    ],
+    "pat": [
+      "呼噜呼噜～嗯……这个手法不错，赏你继续挠下巴喵！",
+      "喵呜♪ 脖子上小金铃铛叮叮当当响起来啦～",
+      "再摸一下头顶，本喵就破例给你踩一会儿奶哦！"
+    ],
+    "feed": [
+      "嗷呜！是香喷喷的烤小鱼干！！人类你太懂本喵了！",
+      "吧唧吧唧……呼噜呼噜～吃完这条还能再来一条吗喵？"
+    ],
+    "drag": [
+      "喵呜？！放、放开本喵的后颈皮！飞机耳都出来啦！",
+      "哇啊别拎着我晃呀，本喵不要面子的嘛！"
+    ],
+    "sleep": [
+      "呼噜……呼噜……梦里全是堆成山的小鱼干……Zzz"
+    ],
+    "angry": [
+      "哈——！弓背炸毛警告！再戳本喵要亮出粉色肉垫喵喵拳啦！"
+    ],
+    "study": [
+      "你认真忙你的，本喵安静揣手手在旁边替你压住键盘～"
+    ],
+    "head_top": [
+      "再摸一下头顶，本喵就破例给你踩一会儿奶哦！",
+      "呼噜呼噜～嗯……这个手法不错，赏你继续挠下巴喵！"
+    ],
+    "cheek": [
+      "呼噜呼噜～嗯……这个手法不错，赏你继续挠下巴喵！"
+    ],
+    "belly": [
+      "喵呜♪ 脖子上小金铃铛叮叮当当响起来啦～"
+    ],
+    "body": [
+      "呼噜……本喵正在巡视桌面领地，一切正常喵。",
+      "喵呜♪ 脖子上小金铃铛叮叮当当响起来啦～"
+    ],
+    "wake": [
+      "唔喵——拉个大大的猫式懒腰，顺便提醒你活动下脖子！"
+    ],
+    "drop": [
+      "喵呜？！放、放开本喵的后颈皮！飞机耳都出来啦！"
+    ],
+    "hungry": [
+      "尾巴尖甩呀甩～人类，是不是该进贡小鱼干了？"
+    ],
+    "dizzy": [
+      "哇啊别拎着我晃呀，本喵不要面子的嘛！"
+    ],
+    "study_end": [
+      "喵呜招财进宝！好运、欧气和小鱼干全都招到你桌面上来！"
+    ]
+  },
+  "notes": "Blender 5.3.1 原创高精雕塑中华田园狸花猫「墨狸」（体素无缝雕塑网格 + 1024x1024 银灰暖棕虎斑/额头M纹/踏雪白爪手绘贴图 + 祖母绿琥珀猫眼 + 中国红金铃项圈 + 26骨骼14套专属猫动作 + 5套3D猫道具）。",
+  "figurine_rhythm": {
+    "breath_tempo": 0.92,
+    "gaze_bias_x": 0.08,
+    "gaze_bias_y": 0.05,
+    "blink_interval": 4.6,
+    "micro_interval": 9.5,
+    "personality": "cozy_tabby_cat"
+  }
+}

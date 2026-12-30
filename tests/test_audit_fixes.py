@@ -230,7 +230,7 @@ class CoreFixesTests(unittest.TestCase):
         self.assertGreaterEqual(theme.pick_font_family.cache_info().hits, 1)
 
     def test_assets_invalidate_clears_canvas_cache(self) -> None:
-        cfg = next(c for c in self.characters if c.slug == "xiaoman")
+        cfg = self.characters[0]
         ca = CharacterAssets(cfg, self.catalog, self.common)
         _ = ca.compose_head("normal")
         self.assertGreater(len(ca._canvas_cache), 0)
@@ -309,7 +309,7 @@ class WindowManagerDialogTests(unittest.TestCase):
         cls.characters = load_characters(paths.CHARACTERS_DIR)
         cls.common = CommonAssets(cls.catalog, paths.ICON_FILE)
 
-    def _make_window(self, slug: str = "elaina") -> PetWindow:
+    def _make_window(self, slug: str = "xingmo") -> PetWindow:
         cfg = next(c for c in self.characters if c.slug == slug)
         assets = CharacterAssets(cfg, self.catalog, self.common)
 
@@ -328,7 +328,7 @@ class WindowManagerDialogTests(unittest.TestCase):
         )
 
     def test_double_click_forwards_to_press_for_three_click_combo(self) -> None:
-        win = self._make_window("elaina")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         hx, hy, hw, hh = win.config.head_rect
         pt = QPointF(
@@ -358,7 +358,7 @@ class WindowManagerDialogTests(unittest.TestCase):
         self.assertGreater(win._combo_mark_until, 0.0, "快速连点 3 下（含双击事件）必须触发 3 连击")
 
     def test_perched_window_does_not_flash_to_floor_on_sit_or_scale(self) -> None:
-        win = self._make_window("elaina")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         win._perch_hwnd = 99999
         win._perch_offset_x = 100.0
@@ -374,22 +374,39 @@ class WindowManagerDialogTests(unittest.TestCase):
         self.assertAlmostEqual(win._y, 120.0, places=1)
 
     def test_wardrobe_replacement_is_deterministic_for_same_slot(self) -> None:
-        win = self._make_window("xiaoman")
-        self.addCleanup(win.dispose)
-        costumes = win.config.folder / "costumes"
-        created = not costumes.is_dir()
-        costumes.mkdir(exist_ok=True)
-        if created:
-            self.addCleanup(lambda: costumes.rmdir() if costumes.is_dir() else None)
-        head_items = [it for it in self.catalog.items.values() if it.mount == "head_top"]
-        self.assertGreaterEqual(len(head_items), 2)
-        first, second = head_items[0], head_items[1]
-        for _ in range(10):
-            win.clear_wardrobe()
-            win.toggle_wardrobe(first)
-            self.assertEqual(win.accessories, (first.id,))
-            win.toggle_wardrobe(second)
-            self.assertEqual(win.accessories, (second.id,))
+        from tests._fixtures import create_synthetic_character
+
+        with tempfile.TemporaryDirectory() as tmp:
+            char_dir = create_synthetic_character(
+                Path(tmp) / "wardrobe_test",
+                with_costumes=True,
+            )
+            cfg = load_character(char_dir)
+            assets = CharacterAssets(cfg, self.catalog, self.common)
+
+            class _Mgr:
+                audio = None
+                windows: list[PetWindow] = []
+
+            win = PetWindow(
+                _Mgr(),
+                cfg,
+                self.catalog,
+                assets,
+                self.common,
+                Settings(first_run=False, auto_watch=False),
+                drop_in=False,
+            )
+            self.addCleanup(win.dispose)
+            head_items = [it for it in self.catalog.items.values() if it.mount == "head_top"]
+            self.assertGreaterEqual(len(head_items), 2)
+            first, second = head_items[0], head_items[1]
+            for _ in range(10):
+                win.clear_wardrobe()
+                win.toggle_wardrobe(first)
+                self.assertEqual(win.accessories, (first.id,))
+                win.toggle_wardrobe(second)
+                self.assertEqual(win.accessories, (second.id,))
 
     def test_manager_mischief_toggle_remodel_cleanup_watcher_and_tray_submenus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -453,8 +470,9 @@ class WindowManagerDialogTests(unittest.TestCase):
                 opener.assert_called_once()
 
             # remodel_character_files removes model.vrm when switching to 2d.
-            custom_dir = chars_dir / "custom_vrm"
-            shutil.copytree(paths.CHARACTERS_DIR / "azhai", custom_dir)
+            from tests._fixtures import create_synthetic_character
+
+            custom_dir = create_synthetic_character(chars_dir / "custom_vrm")
             (custom_dir / "model.vrm").write_bytes(b"glTF")
             (custom_dir / "anime25d.json").write_text('{"mode":"anime25d"}', encoding="utf-8")
             custom_cfg = load_character(custom_dir)

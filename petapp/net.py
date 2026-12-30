@@ -278,6 +278,71 @@ def fetch_json(
         raise RuntimeError(f"网络请求失败：{exc}") from exc
 
 
+def iter_sse_json(
+    url: str,
+    *,
+    method: str = "POST",
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+    max_bytes: int = DEFAULT_MAX_JSON_BYTES,
+    allow_localhost_http: bool = False,
+) -> Any:
+    """Stream Server-Sent Events JSON chunks (OpenAI-compatible) safely.
+
+    If the remote endpoint ignores ``stream: true`` and returns a standard JSON
+    body instead of ``text/event-stream``, the parsed JSON object is yielded once
+    so callers handle both seamlessly.
+    """
+
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "text/event-stream, application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(
+        validate_url(url, allow_localhost_http=allow_localhost_http),
+        data=data,
+        headers=req_headers,
+        method=method,
+    )
+    try:
+        with open_url(req, timeout=timeout, allow_localhost_http=allow_localhost_http) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw = _read_bounded(resp, max_bytes).decode("utf-8", errors="replace").strip()
+                if raw:
+                    yield json.loads(raw)
+                return
+            total = 0
+            for raw_line in resp:
+                total += len(raw_line)
+                if total > max_bytes:
+                    raise RuntimeError("流式响应体积超过安全上限。")
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    body = line[5:].strip()
+                    if not body or body == "[DONE]":
+                        if body == "[DONE]":
+                            break
+                        continue
+                    try:
+                        yield json.loads(body)
+                    except ValueError:
+                        continue
+    except urllib.error.HTTPError as exc:
+        body = exc.read(512).decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"云端接口返回 HTTP {exc.code}: {body}") from exc
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"流式网络请求失败：{exc}") from exc
+
+
 def download_file(
     url: str,
     dest: Path,

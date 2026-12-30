@@ -320,7 +320,7 @@ def build_preview() -> Path:
     draw_background(painter)
 
     # draw pets above the desktop, in left-to-right order
-    for window, pm, px in zip(windows, rendered, positions):
+    for window, pm, px in zip(windows, rendered, positions, strict=False):
         logical_w = window.width()
         logical_h = window.height()
         bottom = TASKBAR_TOP + 2
@@ -330,7 +330,7 @@ def build_preview() -> Path:
 
     # a few decorative hearts / sparkles in the free space
     painter.setPen(Qt.PenStyle.NoPen)
-    for i, (x0, y0, s, colour) in enumerate(
+    for _i, (x0, y0, s, colour) in enumerate(
         ((1190, 256, 9, "#F39AAD"), (1210, 274, 5, "#FFD0D8"), (790, 242, 6, "#FFD166"))
     ):
         petal = QPainterPath()

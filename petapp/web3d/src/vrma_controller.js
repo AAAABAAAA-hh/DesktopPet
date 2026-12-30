@@ -71,7 +71,7 @@ export class VRMAController {
     const hum = vrm?.humanoid;
     if (!clip || !hum || !Array.isArray(clip.tracks)) return bones;
     const nodeNameToBone = new Map();
-    for (const name of ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head']) {
+    for (const name of ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head', 'leftIndexProximal', 'rightIndexProximal']) {
       const node = hum.getNormalizedBoneNode(name);
       if (node && node.name) {
         nodeNameToBone.set(node.name, name);
@@ -104,6 +104,16 @@ export class VRMAController {
     this._captureRestPose(vrm);
     if (this.idleVrmaUrl) {
       this.setIdleVRMA(this.idleVrmaUrl);
+    }
+    this.preloadStateClips();
+  }
+
+  preloadStateClips() {
+    if (!this.vrm || !this.vrmaLibrary) return;
+    for (const mode of STATE_MOCAP_MODES) {
+      if (this.hasAvailableClip(mode)) {
+        this.getClipByName(mode).catch(() => {});
+      }
     }
   }
 

@@ -32,7 +32,7 @@ class CompanionV31Tests(unittest.TestCase):
         cls.characters = load_characters(paths.CHARACTERS_DIR)
         cls.common = CommonAssets(cls.catalog, paths.ICON_FILE)
 
-    def _make_window(self, slug: str = "elaina") -> PetWindow:
+    def _make_window(self, slug: str = "xingmo") -> PetWindow:
         cfg = next(c for c in self.characters if c.slug == slug)
         assets = CharacterAssets(cfg, self.catalog, self.common)
 
@@ -152,10 +152,10 @@ class CompanionV31Tests(unittest.TestCase):
         self.assertNotIn("[mood:", parsed.text)
         self.assertIn("今天也一起加油", parsed.text)
 
-        cfg = next(c for c in self.characters if c.slug == "xiaoman")
+        cfg = next(c for c in self.characters if c.slug == "xingmo")
         prof = CompanionProfile()
-        prof.record_interaction("xiaoman", "pomodoro", xp=260)
-        prog = prof.for_character("xiaoman")
+        prof.record_interaction("xingmo", "pomodoro", xp=260)
+        prog = prof.for_character("xingmo")
 
         # Without API key on remote host -> graceful offline companion reply
         svc = ai_chat.CompanionChatService()
@@ -257,7 +257,7 @@ class CompanionV31Tests(unittest.TestCase):
             self.assertEqual(loaded.chat_api_key, "sk-test-secret")
             self.assertEqual(loaded.chat_api_model, "deepseek-chat")
 
-        win = self._make_window("elaina")
+        win = self._make_window("xingmo")
         self.addCleanup(win.dispose)
         fake_view = mock.MagicMock()
         win._renderer = renderer.Web3DRenderer(fake_view)
@@ -347,12 +347,12 @@ console.log('V31_JS_OK');
 
         dlg = FirstRunSetupDialog(
             self.characters,
-            Settings(first_run=True, last_character="xiaoman"),
+            Settings(first_run=True, last_character="xingmo"),
             self.common.icon,
         )
         self.addCleanup(dlg.close)
         choices = dlg.choices()
-        self.assertEqual(choices.starter_slug, "xiaoman")
+        self.assertEqual(choices.starter_slug, "xingmo")
         self.assertTrue(choices.music_dance_enabled)
         self.assertTrue(choices.social_enabled)
 

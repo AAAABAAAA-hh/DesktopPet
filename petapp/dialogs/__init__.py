@@ -16,6 +16,7 @@ from .import_dialog import (
 from .motion_library import ANIMATION_SLOTS, MotionLibraryPage
 from .settings import SettingsDialog
 from .task_runner import BackgroundTask, TaskManager
+from .wardrobe_popup import WardrobePopup
 from .welcome_dialog import FirstRunSetupDialog, WelcomeChoices
 
 __all__ = [
@@ -35,5 +36,6 @@ __all__ = [
     "PetChatDialog",
     "SettingsDialog",
     "TaskManager",
+    "WardrobePopup",
     "WelcomeChoices",
 ]
